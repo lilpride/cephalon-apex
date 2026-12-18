@@ -1,0 +1,97 @@
+# Warframe Ultimate Helper — Data Source & Knowledge Pack Registry
+# All endpoints below were verified live during environment setup.
+
+[runtime]
+default_mode = "offline_preferred" # "offline_only" | "offline_preferred" | "online_first"
+pack_dir = "data/packs"
+db_dir = "data/db"
+raw_cache_dir = "data/raw"
+user_agent = "WarframeUltimateHelper/0.1 (local-offline-first; +https://github.com/local/warframe-ultimate-helper)"
+
+[sources.wiki]
+name = "Official Warframe Wiki (Weird Gloop MediaWiki)"
+api_url = "https://wiki.warframe.com/api.php"
+lua_modules = [
+  "Module:Weapons/data/primary",
+  "Module:Weapons/data/secondary",
+  "Module:Weapons/data/melee",
+  "Module:Weapons/data/modular",
+  "Module:Weapons/data/archwing",
+  "Module:Weapons/data/misc",
+  "Module:Mods/data",
+  "Module:Warframes/data",
+  "Module:Ability/data",
+  "Module:Arcane/data",
+  "Module:DamageTypes/data",
+  "Module:Companions/data",
+  "Module:Void/data",
+  "Module:Version/data",
+]
+core_mechanics_pages = [
+  "Damage",
+  "Armor",
+  "Shield",
+  "Status_Effect",
+  "Critical_Hit",
+  "Multishot",
+  "Condition_Overload_(Mechanic)",
+  "Overguard",
+  "Mastery_Rank",
+  "Affinity",
+  "Syndicate",
+  "Helminth",
+  "Archon_Shard",
+  "Incarnon",
+]
+
+[sources.wfcd_items]
+name = "WFCD warframe-items (DE Public Export mirror)"
+base_url = "https://raw.githubusercontent.com/WFCD/warframe-items/master/data/json"
+files = [
+  "Warframes.json",
+  "Primary.json",
+  "Secondary.json",
+  "Melee.json",
+  "Mods.json",
+  "Arcanes.json",
+  "Relics.json",
+  "Resources.json",
+  "Archwing.json",
+  "Sentinels.json",
+  "Pets.json",
+  "Quests.json",
+]
+
+[sources.drop_tables]
+name = "WFCD Warframe Drop Data (Official DE Drop Tables parsed)"
+info_url = "https://drops.warframestat.us/data/info.json"
+all_url = "https://drops.warframestat.us/data/all.json"
+
+[sources.worldstate]
+name = "WarframeStat Live WorldState API"
+base_url = "https://api.warframestat.us/pc"
+endpoints = [
+  "cetusCycle",
+  "vallisCycle",
+  "cambionCycle",
+  "duviriCycle",
+  "fissures",
+  "arbitration",
+  "archonHunt",
+  "sortie",
+  "voidTrader",
+  "steelPath",
+  "news",
+]
+
+[sources.market]
+name = "Warframe.market API v2"
+base_url = "https://api.warframe.market/v2"
+versions_url = "https://api.warframe.market/v2/versions"
+items_url = "https://api.warframe.market/v2/items"
+rate_limit_rps = 3
+
+[sources.patchnotes]
+name = "Official Warframe Updates & Devblogs"
+updates_url = "https://www.warframe.com/updates"
+forums_patchnotes_url = "https://forums.warframe.com/forum/3-pc-update-notes/"

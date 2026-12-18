@@ -1,0 +1,16 @@
+[package]
+name = "wf-damage-sim"
+version = "0.1.0"
+edition = "2021"
+description = "High-speed Rust/WASM Warframe damage & Monte Carlo TTK simulator for offline web/desktop execution"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false

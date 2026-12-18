@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.venv/
+venv/
+
+# Node / Frontend build artifacts
+apps/web/node_modules/
+apps/web/dist/
+apps/web/.vite/
+
+# Rust build artifacts (compiled WASM bindings in apps/web/src/wasm/ ARE tracked)
+engine/rust-sim/target/
+
+# Large local/generated databases, media caches & release archives
+# (Published to GitHub Releases instead of git history!)
+data/raw/
+data/media/
+data/wiki_offline/
+data/db/*.sqlite
+data/db/*.sqlite-shm
+data/db/*.sqlite-wal
+data/db/*.duckdb
+data/db/*.duckdb.wal
+data/packs/*.wfpack.tar.zst
+data/packs/_verify*/
+data/packs/_verified*/
+dist-portable/
+
+# Keep browser packs tracked for instant GitHub Pages PWA deploy!
+!apps/web/public/packs/wf-browser-pack.json
+!apps/web/public/packs/wf-master-pack.json
+
+# Secrets & OS
+.env
+.env.*
+.DS_Store
+Thumbs.db
+apps/web/tsconfig.tsbuildinfo

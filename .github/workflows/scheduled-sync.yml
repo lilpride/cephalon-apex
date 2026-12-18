@@ -1,0 +1,109 @@
+name: Automated Warframe Patch Sync & Offline Pack Release
+
+on:
+  schedule:
+    # Twice weekly:
+    # - Mondays 02:00 UTC (right after EDA/ETA weekly reset)
+    # - Thursdays 02:00 UTC (after typical mid-week DE hotfixes)
+    - cron: "0 2 * * 1,4"
+  workflow_dispatch:
+    inputs:
+      build_mega_pack:
+        description: "Also rebuild & publish the Heavy Offline Mega-Pack (with images + full Wiki) to GitHub Releases"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-rebuild:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js 22 & pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Install Python engine dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install duckdb pyarrow polars pysqlite3-binary zstandard numpy scipy httpx[http2] mwparserfromhell lupa fastapi uvicorn typer pydantic pytest ruff
+
+      - name: Sync WFCD, Drop Tables, Warframe Wiki & Patchlogs
+        env:
+          PYTHONPATH: engine/python
+        run: |
+          python -c "
+          from pathlib import Path
+          from wf_helper.ingest.wfcd_ingestor import sync_wfcd_and_drops
+          from wf_helper.ingest.wiki_ingestor import sync_wiki_knowledge
+          from wf_helper.ingest.pack_manager import seed_curated_guides_and_embed, package_offline_bundle
+          db = Path('data/db/warframe_core.sqlite')
+          duck = Path('data/db/warframe_analytics.duckdb')
+          raw = Path('data/raw')
+          print('WFCD:', sync_wfcd_and_drops(db, duck, raw, force_download=True))
+          print('Wiki:', sync_wiki_knowledge(db, raw, force_download=True))
+          print('Curated:', seed_curated_guides_and_embed(db, use_onnx_embeddings=False))
+          print('Core Pack:', package_offline_bundle(db, duck, Path('data/packs/wf-ultimate-full.wfpack.tar.zst')))
+          "
+
+      - name: Rebuild Master Showcase DB, Curated Meta Overrides & Patch-Stale Flags
+        env:
+          PYTHONPATH: engine/python
+        run: python scripts/build_master_database.py --force-download
+
+      - name: Export Updated Browser Knowledge Packs
+        env:
+          PYTHONPATH: engine/python
+        run: python scripts/export_browser_pack.py
+
+      - name: Run Verification Test Suite
+        env:
+          PYTHONPATH: engine/python
+        run: pytest engine/python/tests -q
+
+      - name: Commit Updated Browser Packs to main (triggers silent PWA refresh)
+        run: |
+          git config user.name "Cephalon Apex Bot"
+          git config user.email "cephalon-apex-bot@users.noreply.github.com"
+          git add apps/web/public/packs/wf-browser-pack.json apps/web/public/packs/wf-master-pack.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(data): automated Warframe patch sync & showcase rebuild [$(date -u +%Y-%m-%d)]"
+            git push
+          else
+            echo "No browser pack changes detected."
+          fi
+
+      - name: Build Frontend & Heavy Offline Mega-Pack for GitHub Release
+        if: ${{ github.event_name == 'schedule' || inputs.build_mega_pack == true }}
+        env:
+          PYTHONPATH: engine/python
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          (cd apps/web && pnpm install --no-frozen-lockfile && pnpm build)
+          python scripts/build_heavy_offline_pack.py --max-images 1200
+          python scripts/build_portable_packages.py
+          TAG="latest-offline-pack"
+          NOTES="Automated offline knowledge pack rebuild ($(date -u +%Y-%m-%d\ %H:%M\ UTC)). Includes 121 Warframes, 703 Weapons, 1,582 Mods, 186 Arcanes, 75 Curated Meta + 2,820 Math Baseline Builds, 134 EDA/ETA Modifiers, pre-downloaded item/mod artwork, and expanded offline Wiki corpus."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-portable/* --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" dist-portable/* --title "Cephalon Apex — Latest Offline Mega-Pack & Portable Bundles" --notes "$NOTES"
+          fi

@@ -1,0 +1,16 @@
+[project]
+name = "warframe-ultimate-helper"
+version = "0.1.0"
+description = "Offline-first, online-augmented Warframe mastery system (MR16-22 to LR4-6)"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["engine/python"]
+testpaths = ["engine/python/tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["engine/python"]

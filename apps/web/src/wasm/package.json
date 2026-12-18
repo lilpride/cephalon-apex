@@ -1,0 +1,16 @@
+{
+  "name": "wf-damage-sim",
+  "type": "module",
+  "description": "High-speed Rust/WASM Warframe damage & Monte Carlo TTK simulator for offline web/desktop execution",
+  "version": "0.1.0",
+  "files": [
+    "wf_damage_sim_bg.wasm",
+    "wf_damage_sim.js",
+    "wf_damage_sim.d.ts"
+  ],
+  "main": "wf_damage_sim.js",
+  "types": "wf_damage_sim.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}
