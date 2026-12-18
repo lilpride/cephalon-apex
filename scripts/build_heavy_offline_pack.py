@@ -125,24 +125,61 @@ WIKI_TARGET_PAGES: list[str] = [
 ]
 
 LAUNCHER_WIN_BAT = """@echo off
+setlocal
 cd /d "%~dp0"
 echo ==================================================================
-echo   CEPHALON APEX — 100%% OFFLINE MEGA-PACK (AIR-GAPPED PC EDITION)
+echo   CEPHALON APEX - 100%% OFFLINE MEGA-PACK (WINDOWS EDITION)
 echo ==================================================================
 echo Local databases : warframe_core, warframe_master, warframe_wiki_offline
 echo Local artwork   : data\\media\\items\\ (zero internet required)
 echo.
-if not exist ".venv" (
-  echo Creating local Python virtual environment...
-  py -m venv .venv 2>nul || python -m venv .venv
-  .venv\\Scripts\\pip install -q fastapi "uvicorn[standard]" "pydantic>=2.10" typer rich duckdb zstandard numpy httpx
+
+set "PY_CMD="
+where py >nul 2>nul && set "PY_CMD=py -3"
+if not defined PY_CMD (
+  where python >nul 2>nul && set "PY_CMD=python"
 )
-echo Starting Cephalon Apex Offline Server at http://127.0.0.1:8765 ...
+if not defined PY_CMD (
+  echo [ERROR] Python 3 was not found in PATH.
+  echo Install Python 3 from https://www.python.org/downloads/ and check "Add Python to PATH".
+  pause
+  exit /b 1
+)
+
+set "PYTHONPATH=%CD%\\engine\\python"
+set "WF_PROJECT_ROOT=%CD%"
+set "WF_OFFLINE_ONLY=1"
+
+if not exist ".venv\\Scripts\\python.exe" (
+  echo Setting up local Python environment (first run only^)...
+  %PY_CMD% -m venv .venv >nul 2>nul
+)
+
+if exist ".venv\\Scripts\\python.exe" (
+  ".venv\\Scripts\\python.exe" -c "import fastapi, uvicorn, pydantic, httpx" >nul 2>nul
+  if errorlevel 1 (
+    echo Installing lightweight API dependencies (fastapi, uvicorn, pydantic, httpx^)...
+    ".venv\\Scripts\\python.exe" -m pip install --disable-pip-version-check -q fastapi uvicorn "pydantic>=2.10" httpx >nul 2>nul
+    ".venv\\Scripts\\python.exe" -m pip install --disable-pip-version-check -q zstandard numpy >nul 2>nul
+  )
+)
+
+set "USE_FASTAPI=0"
+if exist ".venv\\Scripts\\python.exe" (
+  ".venv\\Scripts\\python.exe" -c "import uvicorn, wf_helper.api.server" >nul 2>nul
+  if not errorlevel 1 set "USE_FASTAPI=1"
+)
+
+echo Opening Cephalon Apex at http://127.0.0.1:8765 ...
 start "" "http://127.0.0.1:8765"
-set PYTHONPATH=engine\\python
-set WF_PROJECT_ROOT=%CD%
-set WF_OFFLINE_ONLY=1
-.venv\\Scripts\\uvicorn wf_helper.api.server:app --host 127.0.0.1 --port 8765
+
+if "%USE_FASTAPI%"=="1" (
+  echo Mode: Full Local FastAPI Daemon + Local Artwork
+  ".venv\\Scripts\\python.exe" -m uvicorn wf_helper.api.server:app --host 127.0.0.1 --port 8765
+) else (
+  echo Mode: Zero-Dependency Offline Server ^(no pip packages or internet required^)
+  %PY_CMD% scripts\\offline_static_server.py
+)
 pause
 """
 
@@ -150,20 +187,35 @@ LAUNCHER_UNIX_SH = """#!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
 echo "=================================================================="
-echo "  CEPHALON APEX — 100% OFFLINE MEGA-PACK (AIR-GAPPED PC EDITION)"
+echo "  CEPHALON APEX - 100% OFFLINE MEGA-PACK (AIR-GAPPED PC EDITION)"
 echo "=================================================================="
 echo "Local databases : warframe_core, warframe_master, warframe_wiki_offline"
 echo "Local artwork   : data/media/items/ (zero internet required)"
 echo ""
-if [ ! -d ".venv" ]; then
-  echo "Creating local Python virtual environment..."
-  python3 -m venv .venv
-  .venv/bin/pip install -q fastapi "uvicorn[standard]" "pydantic>=2.10" typer rich duckdb zstandard numpy httpx
+export PYTHONPATH="$(pwd)/engine/python"
+export WF_PROJECT_ROOT="$(pwd)"
+export WF_OFFLINE_ONLY=1
+
+if [ ! -x ".venv/bin/python" ]; then
+  echo "Setting up local Python environment (first run only)..."
+  python3 -m venv .venv || true
 fi
-echo "Starting Cephalon Apex Offline Server at http://127.0.0.1:8765 ..."
+
+if [ -x ".venv/bin/python" ] && ! .venv/bin/python -c "import fastapi, uvicorn, pydantic, httpx" >/dev/null 2>&1; then
+  echo "Installing lightweight API dependencies (fastapi, uvicorn, pydantic, httpx)..."
+  .venv/bin/python -m pip install --disable-pip-version-check -q fastapi uvicorn "pydantic>=2.10" httpx || true
+  .venv/bin/python -m pip install --disable-pip-version-check -q zstandard numpy || true
+fi
+
 (sleep 1 && (open "http://127.0.0.1:8765" 2>/dev/null || xdg-open "http://127.0.0.1:8765" 2>/dev/null || true)) &
-PYTHONPATH=engine/python WF_PROJECT_ROOT="$(pwd)" WF_OFFLINE_ONLY=1 \
-  .venv/bin/uvicorn wf_helper.api.server:app --host 127.0.0.1 --port 8765
+
+if [ -x ".venv/bin/python" ] && .venv/bin/python -c "import uvicorn, wf_helper.api.server" >/dev/null 2>&1; then
+  echo "Mode: Full Local FastAPI Daemon + Local Artwork"
+  .venv/bin/python -m uvicorn wf_helper.api.server:app --host 127.0.0.1 --port 8765
+else
+  echo "Mode: Zero-Dependency Offline Server (no pip packages or internet required)"
+  python3 scripts/offline_static_server.py
+fi
 """
 
 README_OFFLINE_MEGA = """CEPHALON APEX — HEAVY PRE-BUNDLED OFFLINE MEGA-PACK (100% AIR-GAPPED PC)
@@ -787,14 +839,20 @@ def package_mega_offline_archive(zstd_level: int = 6) -> dict[str, Any]:
                 if p.is_file():
                     _add_file(tf, p, f"{prefix}/{p.relative_to(PROJECT_ROOT)}")
 
-        # 6. Full offline Wiki JSON corpus
+        # 6. Full offline Wiki JSON corpus + Zero-dependency stdlib server
         _add_file(tf, WIKI_CORPUS_PATH, f"{prefix}/data/wiki_offline/wiki_corpus.json")
+        _add_file(
+            tf,
+            PROJECT_ROOT / "scripts/offline_static_server.py",
+            f"{prefix}/scripts/offline_static_server.py",
+        )
 
-        # 7. One-click cross-platform offline launchers & README
+        # 7. One-click cross-platform offline launchers & README (strict CRLF for Windows .bat!)
+        win_bat_crlf = LAUNCHER_WIN_BAT.replace("\r\n", "\n").replace("\n", "\r\n")
         _add_bytes(
             tf,
             f"{prefix}/OPEN-CEPHALON-APEX-WINDOWS.bat",
-            LAUNCHER_WIN_BAT.encode("utf-8"),
+            win_bat_crlf.encode("ascii", errors="replace"),
             mode=0o644,
         )
         _add_bytes(

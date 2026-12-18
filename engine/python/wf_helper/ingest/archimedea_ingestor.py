@@ -20,7 +20,11 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import mwparserfromhell
+
+try:
+    import mwparserfromhell
+except ImportError:
+    mwparserfromhell = None  # type: ignore[assignment]
 
 from wf_helper.db.master_schema import open_master_db
 

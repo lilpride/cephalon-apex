@@ -552,3 +552,9 @@ dialog::backdrop {
   overscroll-behavior: contain;
 }
 
+@media (max-width: 1080px) {
+  .showcase-grid {
+    grid-template-columns: 1fr !important;
+  }
+}
+

@@ -5,7 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import duckdb
+try:
+    import duckdb
+except ImportError:
+    duckdb = None  # type: ignore[assignment]
 
 # Official 6 Core Syndicate relationship graph: (ally +50%, opposed -50%, enemy -100%)
 SYNDICATE_RELATIONS: dict[str, dict[str, str]] = {

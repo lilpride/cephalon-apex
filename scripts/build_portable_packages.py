@@ -76,9 +76,10 @@ PYTHONPATH=engine/python WF_PROJECT_ROOT="$(pwd)" .venv/bin/uvicorn wf_helper.ap
 """
 
 PWA_OPEN_WINDOWS_BAT = """@echo off
+setlocal
 cd /d "%~dp0"
 echo ======================================================
-echo   CEPHALON APEX — Portable Offline Warframe Helper
+echo   CEPHALON APEX - Portable Offline Warframe Helper
 echo ======================================================
 echo Starting local offline server from: %CD%
 echo Keep this window open while using the app.
@@ -87,7 +88,7 @@ echo.
 start "" "http://localhost:8770"
 where py >nul 2>&1
 if %errorlevel%==0 (
-  py -m http.server 8770 --bind 127.0.0.1
+  py -3 -m http.server 8770 --bind 127.0.0.1
 ) else (
   python -m http.server 8770 --bind 127.0.0.1
 )
@@ -104,31 +105,51 @@ python3 -m http.server 8770 --bind 127.0.0.1
 """
 
 START_BAT = """@echo off
+setlocal
 cd /d "%~dp0"
-if not exist ".venv" (
-  echo Creating local Python venv...
-  py -m venv .venv 2>nul || python -m venv .venv
-  .venv\\Scripts\\pip install -q fastapi "uvicorn[standard]" "pydantic>=2.10" typer rich duckdb pyarrow zstandard numpy scipy sympy polars "httpx[http2]" mwparserfromhell lupa beautifulsoup4 lxml trafilatura feedparser ddgs fastembed pillow pytesseract
+set "PY_CMD="
+where py >nul 2>nul && set "PY_CMD=py -3"
+if not defined PY_CMD (
+  where python >nul 2>nul && set "PY_CMD=python"
 )
-if not exist "data\\db\\warframe_core.sqlite" (
-  if exist "data\\packs\\wf-ultimate-full.wfpack.tar.zst" (
-    set PYTHONPATH=engine\\python
-    .venv\\Scripts\\python -m wf_helper.cli pack-install data\\packs\\wf-ultimate-full.wfpack.tar.zst
+if not defined PY_CMD (
+  echo [ERROR] Python 3 was not found in PATH.
+  pause
+  exit /b 1
+)
+set "PYTHONPATH=%CD%\\engine\\python"
+set "WF_PROJECT_ROOT=%CD%"
+if not exist ".venv\\Scripts\\python.exe" (
+  echo Creating local Python venv (first run only^)...
+  %PY_CMD% -m venv .venv >nul 2>nul
+)
+if exist ".venv\\Scripts\\python.exe" (
+  ".venv\\Scripts\\python.exe" -c "import fastapi, uvicorn, pydantic, httpx" >nul 2>nul
+  if errorlevel 1 (
+    echo Installing lightweight API dependencies (fastapi, uvicorn, pydantic, httpx^)...
+    ".venv\\Scripts\\python.exe" -m pip install --disable-pip-version-check -q fastapi uvicorn "pydantic>=2.10" httpx >nul 2>nul
+    ".venv\\Scripts\\python.exe" -m pip install --disable-pip-version-check -q zstandard numpy >nul 2>nul
   )
 )
-if not exist "data\\db\\warframe_master.sqlite" (
-  if exist "data\\packs\\wf-master-overframe.wfpack.tar.zst" (
-    set PYTHONPATH=engine\\python
-    .venv\\Scripts\\python -m wf_helper.cli pack-install data\\packs\\wf-master-overframe.wfpack.tar.zst
-  )
+set "USE_FASTAPI=0"
+if exist ".venv\\Scripts\\python.exe" (
+  ".venv\\Scripts\\python.exe" -c "import uvicorn, wf_helper.api.server" >nul 2>nul
+  if not errorlevel 1 set "USE_FASTAPI=1"
 )
 echo Starting Cephalon Apex at http://127.0.0.1:8765 ...
 start "" "http://127.0.0.1:8765"
-set PYTHONPATH=engine\\python
-set WF_PROJECT_ROOT=%CD%
-.venv\\Scripts\\uvicorn wf_helper.api.server:app --host 127.0.0.1 --port 8765
+if "%USE_FASTAPI%"=="1" (
+  ".venv\\Scripts\\python.exe" -m uvicorn wf_helper.api.server:app --host 127.0.0.1 --port 8765
+) else (
+  echo Mode: Zero-Dependency Offline Server ^(no pip packages or internet required^)
+  %PY_CMD% scripts\\offline_static_server.py
+)
 pause
 """
+
+
+def _to_crlf_ascii(text: str) -> bytes:
+    return text.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii", errors="replace")
 
 
 def sha256_file(path: Path) -> str:
@@ -146,7 +167,7 @@ def build_pwa_zip() -> Path:
     added_arcnames: set[str] = set()
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         zf.writestr("README_INSTALL.txt", PWA_README)
-        zf.writestr("OPEN-ME-WINDOWS.bat", PWA_OPEN_WINDOWS_BAT)
+        zf.writestr("OPEN-ME-WINDOWS.bat", _to_crlf_ascii(PWA_OPEN_WINDOWS_BAT))
         zf.writestr("OPEN-ME-MAC-LINUX.sh", PWA_OPEN_UNIX_SH)
         for p in sorted(WEB_DIST.rglob("*")):
             if p.is_file():
@@ -228,10 +249,15 @@ def build_pc_bundle() -> Path:
             if pack_file.exists():
                 tf.add(pack_file, arcname=f"cephalon-apex/data/packs/{pack_name}")
 
+        # Zero-dependency offline static server fallback
+        static_srv = PROJECT_ROOT / "scripts/offline_static_server.py"
+        if static_srv.exists():
+            tf.add(static_srv, arcname="cephalon-apex/scripts/offline_static_server.py")
+
         # Cross-platform launcher scripts
         for name, content, mode in (
             ("cephalon-apex/start-linux-mac.sh", START_SH.encode("utf-8"), 0o755),
-            ("cephalon-apex/start-windows.bat", START_BAT.encode("utf-8"), 0o644),
+            ("cephalon-apex/start-windows.bat", _to_crlf_ascii(START_BAT), 0o644),
         ):
             info = tarfile.TarInfo(name=name)
             info.size = len(content)

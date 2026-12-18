@@ -5,14 +5,20 @@ from __future__ import annotations
 import struct
 from pathlib import Path
 
-import duckdb
+try:
+    import duckdb
+except ImportError:
+    duckdb = None  # type: ignore[assignment]
 
 try:
     import pysqlite3 as sqlite3
 except ImportError:
     import sqlite3  # type: ignore[no-redef]
 
-import sqlite_vec
+try:
+    import sqlite_vec
+except ImportError:
+    sqlite_vec = None  # type: ignore[assignment]
 
 DEFAULT_EMBEDDING_DIM = 384  # BAAI/bge-small-en-v1.5 via fastembed
 
@@ -23,18 +29,24 @@ def serialize_f32(vec: list[float]) -> bytes:
 
 
 def open_core_db(db_path: Path, embedding_dim: int = DEFAULT_EMBEDDING_DIM) -> sqlite3.Connection:
-    """Open or initialize the unified offline SQLite database with FTS5 + sqlite-vec."""
+    """Open or initialize the unified offline SQLite database with FTS5 (+ sqlite-vec when available)."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.enable_load_extension(True)
-    sqlite_vec.load(conn)
-    conn.enable_load_extension(False)
+    vec_loaded = False
+    if sqlite_vec is not None and hasattr(conn, "enable_load_extension"):
+        try:
+            conn.enable_load_extension(True)
+            sqlite_vec.load(conn)
+            conn.enable_load_extension(False)
+            vec_loaded = True
+        except (AttributeError, OSError, sqlite3.Error):
+            vec_loaded = False
 
     conn.executescript(
-        f"""
+        """
         CREATE TABLE IF NOT EXISTS items (
             unique_name TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -52,7 +64,7 @@ def open_core_db(db_path: Path, embedding_dim: int = DEFAULT_EMBEDDING_DIM) -> s
             omega_attenuation REAL DEFAULT 1.0,
             wiki_url TEXT DEFAULT '',
             crafting_ingredients_json TEXT DEFAULT '[]',
-            stats_json TEXT DEFAULT '{{}}'
+            stats_json TEXT DEFAULT '{}'
         );
         CREATE INDEX IF NOT EXISTS idx_items_name ON items(name);
         CREATE INDEX IF NOT EXISTS idx_items_category ON items(category);
@@ -71,7 +83,7 @@ def open_core_db(db_path: Path, embedding_dim: int = DEFAULT_EMBEDDING_DIM) -> s
             is_archon INTEGER DEFAULT 0,
             tradable INTEGER DEFAULT 0,
             effects_json TEXT DEFAULT '[]',
-            parsed_stats_json TEXT DEFAULT '{{}}'
+            parsed_stats_json TEXT DEFAULT '{}'
         );
         CREATE INDEX IF NOT EXISTS idx_mods_name ON mods(name);
         CREATE INDEX IF NOT EXISTS idx_mods_compat ON mods(compat_name);
@@ -129,10 +141,6 @@ def open_core_db(db_path: Path, embedding_dim: int = DEFAULT_EMBEDDING_DIM) -> s
             content_rowid='rowid'
         );
 
-        CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_vec USING vec0(
-            embedding float[{embedding_dim}]
-        );
-
         CREATE TABLE IF NOT EXISTS sync_state (
             source_name TEXT PRIMARY KEY,
             remote_hash TEXT DEFAULT '',
@@ -150,8 +158,8 @@ def open_core_db(db_path: Path, embedding_dim: int = DEFAULT_EMBEDDING_DIM) -> s
             mastered_items_json TEXT DEFAULT '[]',
             owned_mods_json TEXT DEFAULT '[]',
             owned_arcanes_json TEXT DEFAULT '[]',
-            syndicate_ranks_json TEXT DEFAULT '{{}}',
-            intrinsics_json TEXT DEFAULT '{{"railjack": 0, "duviri": 0}}',
+            syndicate_ranks_json TEXT DEFAULT '{}',
+            intrinsics_json TEXT DEFAULT '{"railjack": 0, "duviri": 0}',
             steel_path_nodes_completed INTEGER DEFAULT 0,
             updated_utc TEXT DEFAULT ''
         );
@@ -167,6 +175,14 @@ def open_core_db(db_path: Path, embedding_dim: int = DEFAULT_EMBEDDING_DIM) -> s
         );
         """
     )
+    if vec_loaded:
+        conn.execute(
+            f"""
+            CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_vec USING vec0(
+                embedding float[{embedding_dim}]
+            );
+            """
+        )
     conn.commit()
     return conn
 

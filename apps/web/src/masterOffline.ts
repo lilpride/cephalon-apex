@@ -267,12 +267,49 @@ function emptyMasterPack(): MasterBrowserPack {
   };
 }
 
+let localMediaAvailable: boolean | null = null;
+let localMediaProbePromise: Promise<boolean> | null = null;
+
+function probeLocalMediaOnce(): Promise<boolean> {
+  if (localMediaAvailable !== null) {
+    return Promise.resolve(localMediaAvailable);
+  }
+  if (!localMediaProbePromise) {
+    localMediaProbePromise = (async () => {
+      if (
+        typeof fetch === "undefined" ||
+        (typeof window !== "undefined" && window.location.protocol === "file:")
+      ) {
+        localMediaAvailable = false;
+        return false;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 900);
+      try {
+        const res = await fetch("/media/manifest.json", {
+          signal: controller.signal,
+          headers: { Accept: "application/json" },
+        });
+        const ct = res.headers.get("content-type") || "";
+        localMediaAvailable = res.ok && ct.includes("application/json");
+      } catch {
+        localMediaAvailable = false;
+      } finally {
+        clearTimeout(timer);
+      }
+      return Boolean(localMediaAvailable);
+    })();
+  }
+  return localMediaProbePromise;
+}
+
 export async function getMasterPack(): Promise<MasterBrowserPack> {
   if (cachedMasterPack) {
     return cachedMasterPack;
   }
   if (!masterPackPromise) {
     masterPackPromise = (async () => {
+      const mediaProbe = probeLocalMediaOnce();
       const baseUrl = (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL || "./";
       const basePath = baseUrl.replace(/\/?$/, "/");
       const candidates = Array.from(
@@ -285,6 +322,7 @@ export async function getMasterPack(): Promise<MasterBrowserPack> {
           if (res.ok) {
             const parsed = (await res.json()) as MasterBrowserPack;
             if (parsed && Array.isArray(parsed.builds)) {
+              await mediaProbe.catch(() => false);
               cachedMasterPack = parsed;
               cachedIndexes = buildIndexes(parsed);
               return parsed;
@@ -295,6 +333,7 @@ export async function getMasterPack(): Promise<MasterBrowserPack> {
         }
       }
 
+      await mediaProbe.catch(() => false);
       masterPackPromise = null;
       const fallback = emptyMasterPack();
       cachedIndexes = buildIndexes(fallback);
@@ -331,7 +370,7 @@ export function resolveEntityImage(
   if (!img) {
     return { primary: null, fallback: null };
   }
-  if (mode === "pc_daemon") {
+  if (mode === "pc_daemon" || localMediaAvailable === true) {
     return {
       primary: `/media/items/${img}`,
       fallback: `${WF_CDN_IMG_BASE}${img}`,
@@ -3445,7 +3484,7 @@ export async function handleMasterOfflineGet(pathname: string, searchParams: URL
     const origin = (searchParams.get("origin") || "").trim().toLowerCase();
     const staleOnly = searchParams.get("stale_only") === "true" || searchParams.get("stale_only") === "1";
     const q = (searchParams.get("q") || "").trim().toLowerCase();
-    const limit = Math.max(1, Math.min(300, Number(searchParams.get("limit") || 60)));
+    const limit = Math.max(1, Math.min(4000, Number(searchParams.get("limit") || 60)));
 
     const customBuilds = loadCustomBuilds();
     const matchedCustom = customBuilds.filter((b) => {

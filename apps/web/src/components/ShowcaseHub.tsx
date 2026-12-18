@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { apiGet, apiPost, getRuntimeMode } from "../api";
-import { resolveEntityImage } from "../masterOffline";
+import { getMasterPack, resolveEntityImage } from "../masterOffline";
 import {
   CUSTOM_BUILDS_UPDATED_EVENT,
   deleteCustomBuild,
@@ -64,6 +64,30 @@ interface ShowcaseDetailRaw extends ShowcaseListItem {
   playstyle_guide?: string;
 }
 
+interface ArsenalConfigEntry {
+  configCode: string;
+  shortLabel: string;
+  tabSubLabel: string;
+  build: ShowcaseListItem;
+}
+
+interface ArsenalGearGroup {
+  key: string;
+  entity_type: string;
+  entity_name: string;
+  builds: ArsenalConfigEntry[];
+  hasCurated: boolean;
+  hasCustom: boolean;
+  hasStale: boolean;
+  staleReason: string;
+  bestTier: string;
+  bestTierRank: number;
+  peakDps: number;
+  peakStrength?: number;
+  peakEhp?: number;
+  topArcane: string | null;
+}
+
 interface CatalogMod {
   name: string;
   compat_class?: string;
@@ -119,7 +143,144 @@ const CANONICAL_MISSIONS = [
   "ETA",
 ];
 
-const PAGE_SIZE = 36;
+const PAGE_SIZE = 48;
+
+const TIER_ORDER: Record<string, number> = {
+  "S+": 0,
+  S: 1,
+  A: 2,
+  B: 3,
+  C: 4,
+};
+
+function tierRankOrder(tier?: string): number {
+  return TIER_ORDER[(tier ?? "").trim().toUpperCase()] ?? 5;
+}
+
+function makeGearKey(entityType?: string, entityName?: string): string {
+  return `${(entityType || "primary").trim().toLowerCase()}:${(entityName || "").trim().toLowerCase()}`;
+}
+
+function configLetterLabel(index: number): string {
+  if (index < 26) {
+    return `CONFIG ${String.fromCharCode(65 + index)}`;
+  }
+  return `CONFIG ${index + 1}`;
+}
+
+function configOriginSortRank(origin?: string): number {
+  const norm = (origin ?? "").trim().toLowerCase();
+  if (norm === "curated_meta") return 0;
+  if (norm === "user_custom" || norm === "custom") return 2;
+  return 1;
+}
+
+function configArchetypeSortRank(build: ShowcaseListItem): number {
+  const arch = (build.archetype ?? "").trim().toLowerCase();
+  const title = (build.title ?? "").toLowerCase();
+  if (arch === "general_sp" || arch.includes("all_rounder") || title.includes("all-rounder")) return 0;
+  if (arch === "grineer_scaldra" || arch.includes("grineer")) return 1;
+  if (arch === "corpus_techrot" || arch.includes("corpus")) return 2;
+  if (arch === "murmur_eda" || arch.includes("murmur")) return 3;
+  if (arch === "level_cap" || arch.includes("level_cap")) return 4;
+  if (arch === "eda_eta") return 5;
+  if (arch === "melee_influence" || arch.includes("influence")) return 6;
+  if (arch === "tennokai_combo" || arch.includes("tennokai")) return 7;
+  if (arch === "heavy_or_duplicate" || arch.includes("heavy_slash") || arch.includes("heavy")) return 8;
+  if (arch === "profit_taker_general" || arch.includes("profit_taker")) return 9;
+  if (arch === "heavy_warfare_eta" || arch.includes("heavy_warfare")) return 10;
+  return 50;
+}
+
+function deriveConfigLabels(build: ShowcaseListItem): { shortLabel: string; tabSubLabel: string } {
+  const origin = (build.build_origin ?? "").trim().toLowerCase();
+  if (origin === "curated_meta") {
+    return { shortLabel: "★ Curated", tabSubLabel: "Curated Meta" };
+  }
+  if (origin === "user_custom" || origin === "custom") {
+    const rawTitle = (build.title ?? "").trim();
+    const dashParts = rawTitle.split(/\s[—–-]\s/);
+    const tail = (dashParts.length > 1 ? dashParts.slice(1).join(" - ") : rawTitle)
+      .replace(/\s*\(custom\)\s*$/i, "")
+      .trim();
+    const cleaned =
+      tail && tail.toLowerCase() !== (build.entity_name ?? "").trim().toLowerCase()
+        ? tail.length > 26
+          ? `${tail.slice(0, 24).trim()}…`
+          : tail
+        : "Custom";
+    return { shortLabel: "Custom", tabSubLabel: cleaned };
+  }
+
+  const arch = (build.archetype ?? "").trim().toLowerCase();
+  const title = build.title ?? "";
+  const titleLow = title.toLowerCase();
+
+  if (arch === "general_sp" || arch.includes("all_rounder")) {
+    if (titleLow.includes("viral + hm") || titleLow.includes("viral+hm")) {
+      return { shortLabel: "General SP", tabSubLabel: "General SP (Viral+HM)" };
+    }
+    if (titleLow.includes("viral + heat") || titleLow.includes("viral+heat")) {
+      return { shortLabel: "General SP", tabSubLabel: "General SP (Viral+Heat)" };
+    }
+    return { shortLabel: "General SP", tabSubLabel: "General SP" };
+  }
+  if (arch === "grineer_scaldra" || arch.includes("grineer")) {
+    return { shortLabel: "Grineer", tabSubLabel: "Grineer & Scaldra" };
+  }
+  if (arch === "corpus_techrot" || arch.includes("corpus")) {
+    return { shortLabel: "Corpus", tabSubLabel: "Corpus & Techrot" };
+  }
+  if (arch === "murmur_eda" || arch.includes("murmur")) {
+    return { shortLabel: "Murmur", tabSubLabel: "Murmur & EDA" };
+  }
+  if (arch === "level_cap" || arch.includes("level_cap")) {
+    return { shortLabel: "Level Cap", tabSubLabel: "Level Cap" };
+  }
+  if (arch === "eda_eta") {
+    return { shortLabel: "EDA / ETA", tabSubLabel: "EDA / ETA" };
+  }
+  if (arch === "melee_influence" || arch.includes("influence")) {
+    return { shortLabel: "Influence", tabSubLabel: "Melee Influence" };
+  }
+  if (arch === "tennokai_combo" || arch.includes("tennokai")) {
+    return { shortLabel: "Tennokai", tabSubLabel: "Tennokai Hybrid" };
+  }
+  if (arch === "heavy_or_duplicate" || arch.includes("heavy_slash") || arch.includes("heavy")) {
+    if (titleLow.includes("heavy slam")) {
+      return { shortLabel: "Heavy Slam", tabSubLabel: "Heavy Slam" };
+    }
+    if (titleLow.includes("heavy slash")) {
+      return { shortLabel: "Heavy Slash", tabSubLabel: "Heavy Slash" };
+    }
+    if (titleLow.includes("duplicate")) {
+      return { shortLabel: "Duplicate", tabSubLabel: "Melee Duplicate" };
+    }
+    return { shortLabel: "Heavy Slash", tabSubLabel: "Heavy Slash" };
+  }
+  if (arch === "profit_taker_general" || arch.includes("profit_taker")) {
+    return { shortLabel: "Profit-Taker", tabSubLabel: "Profit-Taker" };
+  }
+  if (arch === "heavy_warfare_eta" || arch.includes("heavy_warfare")) {
+    return { shortLabel: "Heavy Warfare", tabSubLabel: "Heavy Warfare / ETA" };
+  }
+
+  const fallback = arch
+    ? arch
+        .replace(/^curated_/, "")
+        .split("_")
+        .filter(Boolean)
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(" ")
+    : "Standard";
+  const short = fallback.length > 18 ? `${fallback.slice(0, 16).trim()}…` : fallback;
+  return { shortLabel: short, tabSubLabel: fallback };
+}
+
+function hasFullBuildDetails(item: ShowcaseListItem): item is ShowcaseDetailRaw {
+  const candidate = item as ShowcaseDetailRaw;
+  return Array.isArray(candidate.mod_slots) && candidate.mod_slots.length > 0;
+}
 
 const SHARD_COLORS_STYLE: Record<string, { color: string; bg: string; border: string }> = {
   Crimson: { color: "#e2786c", bg: "rgba(217, 100, 87, 0.14)", border: "rgba(217, 100, 87, 0.42)" },
@@ -431,9 +592,17 @@ function matchesModCompatibility(mod: CatalogMod, entityType: string, entityName
 }
 
 /** Crisp Orokin thumbnail with multi-stage fallback (primary -> fallback -> geometric monogram) */
-function EntityThumb({ name, size = 44 }: { name: string; size?: number }) {
+function EntityThumb({
+  name,
+  size = 44,
+  packReady = false,
+}: {
+  name: string;
+  size?: number;
+  packReady?: boolean;
+}) {
   const mode = getRuntimeMode();
-  const resolved = useMemo(() => resolveEntityImage(name, mode), [name, mode]);
+  const resolved = useMemo(() => resolveEntityImage(name, mode), [name, mode, packReady]);
   const [stage, setStage] = useState<0 | 1 | 2>(0);
 
   useEffect(() => {
@@ -555,6 +724,7 @@ export default function ShowcaseHub({
   onClearInitialBuildId,
 }: ShowcaseHubProps) {
   const headingId = useId();
+  const configTabIdPrefix = useId();
   const factionCaptionId = useId();
   const missionCaptionId = useId();
   const modDialogTitleId = useId();
@@ -563,6 +733,9 @@ export default function ShowcaseHub({
   const { isOwnedItem, isOwnedMod, isOwnedArcane, ownedCount, inventory } = useTennoInventory();
   const hasOwnedMods = inventory.ownedMods.length > 0;
   const hasOwnedArcanes = inventory.ownedArcanes.length > 0;
+
+  // Ensure master pack + /media/manifest.json probe settle so EntityThumb always picks local artwork
+  const [packReady, setPackReady] = useState(false);
 
   // Summary & list state
   const [summary, setSummary] = useState<MasterSummary | null>(null);
@@ -580,7 +753,8 @@ export default function ShowcaseHub({
   const [ownedOnly, setOwnedOnly] = useState(false);
   const [staleOnly, setStaleOnly] = useState(false);
 
-  // Inspector & Editor state
+  // Arsenal Gear Selection & Config Inspector state
+  const [selectedGearKey, setSelectedGearKey] = useState<string | null>(null);
   const [selectedBuildId, setSelectedBuildId] = useState<string | null>(null);
   const [activeBuild, setActiveBuild] = useState<ShowcaseBuildRecord | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -607,7 +781,13 @@ export default function ShowcaseHub({
   const [importCodeInput, setImportCodeInput] = useState("");
   const [importCodeError, setImportCodeError] = useState<string | null>(null);
 
+  // In-memory cache of fetched build details for 0ms Config A/B/C switching
+  const detailCacheRef = useRef<Map<string, ShowcaseBuildRecord>>(new Map());
+  const detailReqSeqRef = useRef(0);
+  const pendingJumpBuildIdRef = useRef<string | null>(null);
+
   const tabButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const configTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const inspectorRef = useRef<HTMLDivElement | null>(null);
 
   useDialogLightDismiss(modDialogRef, () => setPickerTarget(null));
@@ -615,6 +795,19 @@ export default function ShowcaseHub({
     setShareCopied(false);
     setImportCodeError(null);
   });
+
+  // Load master pack metadata once so image resolver has manifest & local media probe ready
+  useEffect(() => {
+    let mounted = true;
+    getMasterPack()
+      .then(() => {
+        if (mounted) setPackReady(true);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   // Sync custom builds on event
   useEffect(() => {
@@ -636,7 +829,7 @@ export default function ShowcaseHub({
       .catch(() => {});
   }, []);
 
-  // Load showcase list whenever filters change
+  // Load ALL matching showcase builds (limit=3500) whenever server-side filters change
   useEffect(() => {
     let cancelled = false;
     setVisibleCount(PAGE_SIZE);
@@ -649,7 +842,7 @@ export default function ShowcaseHub({
 
     setListLoading(true);
     const params = new URLSearchParams();
-    params.set("limit", "200");
+    params.set("limit", "3500");
     if (category !== "all") params.set("entity_type", category);
     if (originFilter === "curated_meta" || originFilter === "math_baseline") {
       params.set("origin", originFilter);
@@ -676,8 +869,8 @@ export default function ShowcaseHub({
     };
   }, [category, originFilter, tierFilter, staleOnly, debouncedQuery]);
 
-  // Merge custom builds + server builds and apply client-side filters
-  const displayedBuilds = useMemo(() => {
+  // Merge custom builds + server builds (deduplicated by build_id) and group into unique Arsenal Gear Entries
+  const { gearGroups, totalMatchingConfigs } = useMemo(() => {
     const q = debouncedQuery.toLowerCase();
     const filteredCustom: ShowcaseListItem[] =
       originFilter === "all" || originFilter === "custom"
@@ -700,69 +893,357 @@ export default function ShowcaseHub({
           })
         : [];
 
-    const combined = [...filteredCustom, ...serverBuilds];
-    if (ownedOnly && ownedCount > 0) {
-      return combined.filter((b) => isOwnedItem(b.entity_name));
+    const seenIds = new Set<string>();
+    const combined: ShowcaseListItem[] = [];
+    for (const b of [...filteredCustom, ...serverBuilds]) {
+      if (!b.build_id || seenIds.has(b.build_id)) continue;
+      if (ownedOnly && ownedCount > 0 && !isOwnedItem(b.entity_name)) continue;
+      seenIds.add(b.build_id);
+      combined.push(b);
     }
-    return combined;
-  }, [customBuilds, serverBuilds, originFilter, category, tierFilter, staleOnly, debouncedQuery, ownedOnly, ownedCount, isOwnedItem]);
 
-  const paginatedBuilds = useMemo(
-    () => displayedBuilds.slice(0, visibleCount),
-    [displayedBuilds, visibleCount]
+    const bucketMap = new Map<string, ShowcaseListItem[]>();
+    for (const b of combined) {
+      const key = makeGearKey(b.entity_type, b.entity_name);
+      const list = bucketMap.get(key);
+      if (list) list.push(b);
+      else bucketMap.set(key, [b]);
+    }
+
+    const groups: ArsenalGearGroup[] = [];
+    for (const [key, rawList] of bucketMap.entries()) {
+      const sortedRaw = [...rawList].sort((a, b) => {
+        const originDiff = configOriginSortRank(a.build_origin) - configOriginSortRank(b.build_origin);
+        if (originDiff !== 0) return originDiff;
+        const archDiff = configArchetypeSortRank(a) - configArchetypeSortRank(b);
+        if (archDiff !== 0) return archDiff;
+        const tierDiff = tierRankOrder(a.tier_rank) - tierRankOrder(b.tier_rank);
+        if (tierDiff !== 0) return tierDiff;
+        return a.title.localeCompare(b.title);
+      });
+
+      const configEntries: ArsenalConfigEntry[] = sortedRaw.map((b, idx) => {
+        const { shortLabel, tabSubLabel } = deriveConfigLabels(b);
+        return {
+          configCode: configLetterLabel(idx),
+          shortLabel,
+          tabSubLabel,
+          build: b,
+        };
+      });
+
+      const primaryBuild = sortedRaw[0];
+      let hasCurated = false;
+      let hasCustom = false;
+      let hasStale = false;
+      let staleReason = "";
+      let bestTier = primaryBuild.tier_rank || "A";
+      let bestTierRank = tierRankOrder(bestTier);
+      let peakDps = 0;
+      let peakStrength: number | undefined;
+      let peakEhp: number | undefined;
+      let topArcane: string | null = null;
+
+      for (const b of sortedRaw) {
+        if (b.build_origin === "curated_meta") hasCurated = true;
+        if (isCustomOrigin(b.build_origin)) hasCustom = true;
+        if (b.patch_stale) {
+          hasStale = true;
+          if (!staleReason && b.patch_stale_reason) staleReason = b.patch_stale_reason;
+        }
+        const tRank = tierRankOrder(b.tier_rank);
+        if (tRank < bestTierRank) {
+          bestTierRank = tRank;
+          bestTier = b.tier_rank || bestTier;
+        }
+        const metrics = b.computed_metrics ?? {};
+        const dps = Number(metrics.sustained_dps ?? 0);
+        if (Number.isFinite(dps) && dps > peakDps) peakDps = dps;
+        if (b.entity_type.toLowerCase() === "warframe") {
+          const strVal = Number(metrics.effective_strength_pct);
+          if (Number.isFinite(strVal) && strVal > 0 && (peakStrength === undefined || strVal > peakStrength)) {
+            peakStrength = strVal;
+          }
+          const ehpVal = Number(metrics.health_ehp);
+          if (Number.isFinite(ehpVal) && ehpVal > 0 && (peakEhp === undefined || ehpVal > peakEhp)) {
+            peakEhp = ehpVal;
+          }
+        }
+        if (!topArcane && Array.isArray(b.arcanes) && b.arcanes.length > 0) {
+          topArcane = getArcaneName(b.arcanes[0]);
+        }
+      }
+
+      groups.push({
+        key,
+        entity_type: (primaryBuild.entity_type || "primary").toLowerCase(),
+        entity_name: primaryBuild.entity_name || "Unknown",
+        builds: configEntries,
+        hasCurated,
+        hasCustom,
+        hasStale,
+        staleReason,
+        bestTier,
+        bestTierRank,
+        peakDps,
+        peakStrength,
+        peakEhp,
+        topArcane,
+      });
+    }
+
+    const filterPrioritizesTier = ownedOnly || Boolean(debouncedQuery) || tierFilter !== "all";
+    groups.sort((a, b) => {
+      if (filterPrioritizesTier) {
+        if (a.bestTierRank !== b.bestTierRank) return a.bestTierRank - b.bestTierRank;
+        if (a.hasCurated !== b.hasCurated) return a.hasCurated ? -1 : 1;
+        return a.entity_name.localeCompare(b.entity_name);
+      }
+      if (a.hasCurated !== b.hasCurated) return a.hasCurated ? -1 : 1;
+      if (a.bestTierRank !== b.bestTierRank) return a.bestTierRank - b.bestTierRank;
+      if (a.hasCustom !== b.hasCustom) return a.hasCustom ? -1 : 1;
+      return a.entity_name.localeCompare(b.entity_name);
+    });
+
+    return {
+      gearGroups: groups,
+      totalMatchingConfigs: combined.length,
+    };
+  }, [
+    customBuilds,
+    serverBuilds,
+    originFilter,
+    category,
+    tierFilter,
+    staleOnly,
+    debouncedQuery,
+    ownedOnly,
+    ownedCount,
+    isOwnedItem,
+  ]);
+
+  const paginatedGroups = useMemo(
+    () => gearGroups.slice(0, visibleCount),
+    [gearGroups, visibleCount]
   );
 
-  // Select a build to inspect
+  // Select a specific config build (0ms instant via detailCacheRef / local customBuilds / inline offline payload)
   const selectBuild = useCallback(
     async (item: ShowcaseListItem) => {
+      const reqSeq = ++detailReqSeqRef.current;
       setSelectedBuildId(item.build_id);
+      if (item.entity_name) {
+        setSelectedGearKey(makeGearKey(item.entity_type, item.entity_name));
+      }
       setIsEditing(false);
       setDraftBuild(null);
       setSaveNotice(null);
       setDetailError(null);
 
-      // Check local custom builds first
+      // 1. Check local custom builds first (0ms)
       const localMatch = customBuilds.find((c) => c.build_id === item.build_id);
       if (localMatch) {
+        detailCacheRef.current.set(localMatch.build_id, localMatch);
+        setSelectedGearKey(makeGearKey(localMatch.entity_type, localMatch.entity_name));
         setActiveBuild(localMatch);
         setDetailLoading(false);
         return;
       }
 
+      // 2. Check in-memory detail cache (0ms)
+      const cached = detailCacheRef.current.get(item.build_id);
+      if (cached) {
+        setSelectedGearKey(makeGearKey(cached.entity_type, cached.entity_name));
+        setActiveBuild(cached);
+        setDetailLoading(false);
+        return;
+      }
+
+      // 3. Offline mode list items already carry full mod slots & matrices (0ms)
+      if (hasFullBuildDetails(item)) {
+        const normalized = normalizeBuildDetail(item);
+        detailCacheRef.current.set(normalized.build_id, normalized);
+        setSelectedGearKey(makeGearKey(normalized.entity_type, normalized.entity_name));
+        setActiveBuild(normalized);
+        setDetailLoading(false);
+        return;
+      }
+
+      // 4. Fetch from daemon API and store in detailCacheRef
       setDetailLoading(true);
       try {
         const detail = await apiGet<ShowcaseDetailRaw>(
           `/api/master/showcase/${encodeURIComponent(item.build_id)}`
         );
-        setActiveBuild(normalizeBuildDetail(detail));
+        const normalized = normalizeBuildDetail(detail);
+        detailCacheRef.current.set(normalized.build_id, normalized);
+        if (detailReqSeqRef.current !== reqSeq) return;
+        setSelectedGearKey(makeGearKey(normalized.entity_type, normalized.entity_name));
+        setActiveBuild(normalized);
       } catch (err) {
+        if (detailReqSeqRef.current !== reqSeq) return;
         setDetailError(err instanceof Error ? err.message : "Unable to load build details.");
       } finally {
-        setDetailLoading(false);
+        if (detailReqSeqRef.current === reqSeq) {
+          setDetailLoading(false);
+        }
       }
     },
     [customBuilds]
   );
 
-  // Load jumped build directly when arriving from EDA/ETA Solver
+  // Select a Warframe/Weapon card from the left Arsenal list
+  const selectGearGroup = useCallback(
+    (group: ArsenalGearGroup) => {
+      setSelectedGearKey(group.key);
+      // If clicking the already-selected gear item and its current config belongs to this group, keep it
+      const existing = group.builds.find((c) => c.build.build_id === selectedBuildId);
+      const target = existing ? existing.build : group.builds[0]?.build;
+      if (target) {
+        selectBuild(target).catch(() => {});
+      }
+    },
+    [selectedBuildId, selectBuild]
+  );
+
+  // Resolve active ArsenalGearGroup & its Config A/B/C list
+  const selectedGroup = useMemo(() => {
+    if (selectedGearKey) {
+      const byKey = gearGroups.find((g) => g.key === selectedGearKey);
+      if (byKey) return byKey;
+    }
+    if (selectedBuildId) {
+      const byBuild = gearGroups.find((g) => g.builds.some((c) => c.build.build_id === selectedBuildId));
+      if (byBuild) return byBuild;
+    }
+    return null;
+  }, [gearGroups, selectedGearKey, selectedBuildId]);
+
+  const activeGroupConfigs = useMemo<ArsenalConfigEntry[]>(() => {
+    if (selectedGroup) return selectedGroup.builds;
+    if (activeBuild) {
+      const { shortLabel, tabSubLabel } = deriveConfigLabels(activeBuild);
+      return [
+        {
+          configCode: "CONFIG A",
+          shortLabel,
+          tabSubLabel,
+          build: activeBuild,
+        },
+      ];
+    }
+    return [];
+  }, [selectedGroup, activeBuild]);
+
+  // Background-prefetch sibling Config A/B/C details for the currently selected Warframe/Weapon
+  useEffect(() => {
+    if (!selectedGroup) return;
+    let cancelled = false;
+    for (const cfg of selectedGroup.builds) {
+      const id = cfg.build.build_id;
+      if (detailCacheRef.current.has(id)) continue;
+      if (customBuilds.some((c) => c.build_id === id)) continue;
+      if (hasFullBuildDetails(cfg.build)) {
+        detailCacheRef.current.set(id, normalizeBuildDetail(cfg.build));
+        continue;
+      }
+      apiGet<ShowcaseDetailRaw>(`/api/master/showcase/${encodeURIComponent(id)}`)
+        .then((raw) => {
+          if (!cancelled) {
+            detailCacheRef.current.set(id, normalizeBuildDetail(raw));
+          }
+        })
+        .catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedGroup, customBuilds]);
+
+  // Handle deep-jump from ArchimedeaSolver (`initialBuildId`) -> select matching gear group + exact Config tab
   useEffect(() => {
     if (!initialBuildId) return;
-    selectBuild({
-      build_id: initialBuildId,
-      entity_type: "warframe",
-      entity_name: "",
-      title: "",
-      tier_rank: "S",
-    }).catch(() => {});
-    onClearInitialBuildId?.();
-  }, [initialBuildId, onClearInitialBuildId, selectBuild]);
+    pendingJumpBuildIdRef.current = initialBuildId;
 
-  // Auto-select the first build on initial load
-  useEffect(() => {
-    if (!selectedBuildId && !initialBuildId && displayedBuilds.length > 0 && !listLoading) {
-      selectBuild(displayedBuilds[0]).catch(() => {});
+    const existingGroupIdx = gearGroups.findIndex((g) =>
+      g.builds.some((c) => c.build.build_id === initialBuildId)
+    );
+    if (existingGroupIdx >= 0) {
+      const group = gearGroups[existingGroupIdx];
+      const matchCfg = group.builds.find((c) => c.build.build_id === initialBuildId)!;
+      setSelectedGearKey(group.key);
+      if (existingGroupIdx >= visibleCount) {
+        setVisibleCount(existingGroupIdx + PAGE_SIZE);
+      }
+      selectBuild(matchCfg.build).catch(() => {});
+      pendingJumpBuildIdRef.current = null;
+    } else {
+      // Load the jumped build immediately while full list loads or filters clear
+      selectBuild({
+        build_id: initialBuildId,
+        entity_type: "warframe",
+        entity_name: "",
+        title: "",
+        tier_rank: "S",
+      }).catch(() => {});
     }
-  }, [selectedBuildId, initialBuildId, displayedBuilds, listLoading, selectBuild]);
+    onClearInitialBuildId?.();
+  }, [initialBuildId, gearGroups, visibleCount, onClearInitialBuildId, selectBuild]);
+
+  // Once gearGroups finishes loading after a deep-jump, sync selectedGearKey & exact Config tab
+  useEffect(() => {
+    const pendingId = pendingJumpBuildIdRef.current;
+    if (!pendingId || listLoading) return;
+
+    const idx = gearGroups.findIndex((g) => g.builds.some((c) => c.build.build_id === pendingId));
+    if (idx >= 0) {
+      const group = gearGroups[idx];
+      setSelectedGearKey(group.key);
+      setSelectedBuildId(pendingId);
+      if (idx >= visibleCount) {
+        setVisibleCount(idx + PAGE_SIZE);
+      }
+      pendingJumpBuildIdRef.current = null;
+    } else if (
+      category !== "all" ||
+      originFilter !== "all" ||
+      tierFilter !== "all" ||
+      searchQuery !== "" ||
+      ownedOnly ||
+      staleOnly
+    ) {
+      // Clear active filters that hid the jumped build so its gear card + Config tabs appear
+      setCategory("all");
+      setOriginFilter("all");
+      setTierFilter("all");
+      setSearchQuery("");
+      setOwnedOnly(false);
+      setStaleOnly(false);
+    } else {
+      pendingJumpBuildIdRef.current = null;
+    }
+  }, [gearGroups, listLoading, visibleCount, category, originFilter, tierFilter, searchQuery, ownedOnly, staleOnly]);
+
+  // Auto-select first gear group (Config A) on initial load or when filters exclude the active gear
+  useEffect(() => {
+    if (listLoading || isEditing || pendingJumpBuildIdRef.current || initialBuildId) return;
+    if (gearGroups.length === 0) return;
+
+    const currentGroup = selectedGearKey ? gearGroups.find((g) => g.key === selectedGearKey) : undefined;
+    if (!currentGroup) {
+      const firstGroup = gearGroups[0];
+      if (firstGroup?.builds[0]) {
+        setSelectedGearKey(firstGroup.key);
+        selectBuild(firstGroup.builds[0].build).catch(() => {});
+      }
+      return;
+    }
+
+    const activeStillInGroup = currentGroup.builds.some((c) => c.build.build_id === selectedBuildId);
+    if (!activeStillInGroup && currentGroup.builds[0]) {
+      selectBuild(currentGroup.builds[0].build).catch(() => {});
+    }
+  }, [gearGroups, listLoading, isEditing, initialBuildId, selectedGearKey, selectedBuildId, selectBuild]);
 
   // Fetch mods when Mod Picker opens or search changes
   useEffect(() => {
@@ -962,26 +1443,42 @@ export default function ShowcaseHub({
     };
 
     const nextList = saveCustomBuild(toSave);
+    detailCacheRef.current.set(toSave.build_id, toSave);
     setCustomBuilds(nextList);
+    setSelectedGearKey(makeGearKey(toSave.entity_type, toSave.entity_name));
     setActiveBuild(toSave);
     setSelectedBuildId(toSave.build_id);
     setIsEditing(false);
     setDraftBuild(null);
-    setSaveNotice("Saved to My Custom Builds!");
+    setSaveNotice("Saved to My Custom Configs!");
   }
 
   function handleDeleteCustomBuild(buildId: string) {
     const nextList = deleteCustomBuild(buildId);
+    detailCacheRef.current.delete(buildId);
     setCustomBuilds(nextList);
-    setSaveNotice("Deleted custom build.");
+    setSaveNotice("Deleted custom config.");
     setIsEditing(false);
     setDraftBuild(null);
-    if (serverBuilds.length > 0) {
-      selectBuild(serverBuilds[0]).catch(() => {});
+
+    // Stay on the same Warframe/Weapon and switch to its first remaining Config if available
+    const remainingSibling = selectedGroup?.builds.find((c) => c.build.build_id !== buildId);
+    if (remainingSibling) {
+      selectBuild(remainingSibling.build).catch(() => {});
+      return;
+    }
+
+    const fallbackGroup = gearGroups.find((g) => g.builds.some((c) => c.build.build_id !== buildId));
+    const fallbackCfg = fallbackGroup?.builds.find((c) => c.build.build_id !== buildId);
+    if (fallbackGroup && fallbackCfg) {
+      setSelectedGearKey(fallbackGroup.key);
+      selectBuild(fallbackCfg.build).catch(() => {});
     } else if (nextList.length > 0) {
+      setSelectedGearKey(makeGearKey(nextList[0].entity_type, nextList[0].entity_name));
       setActiveBuild(nextList[0]);
       setSelectedBuildId(nextList[0].build_id);
     } else {
+      setSelectedGearKey(null);
       setActiveBuild(null);
       setSelectedBuildId(null);
     }
@@ -1045,6 +1542,7 @@ export default function ShowcaseHub({
           ? { ...existing }
           : { name: "", polarity: "", slot_polarity: "", drain: 0, raw_drain: 0, effective_drain: 0, matched: false };
       });
+      setSelectedGearKey(makeGearKey(norm.entity_type, norm.entity_name));
       setActiveBuild(norm);
       setSelectedBuildId(norm.build_id);
       setDraftBuild({ ...norm, mod_slots: paddedSlots });
@@ -1070,7 +1568,7 @@ export default function ShowcaseHub({
     }
   }
 
-  // Keyboard arrow navigation for accessible tablist
+  // Keyboard arrow navigation for Category tablist
   function handleTabKeyDown(e: React.KeyboardEvent<HTMLButtonElement>, index: number) {
     let nextIdx: number | null = null;
     if (e.key === "ArrowRight") nextIdx = (index + 1) % CATEGORIES.length;
@@ -1081,6 +1579,27 @@ export default function ShowcaseHub({
       e.preventDefault();
       setCategory(CATEGORIES[nextIdx].id);
       tabButtonRefs.current[nextIdx]?.focus();
+    }
+  }
+
+  // Keyboard arrow navigation for Arsenal Loadout Configs tablist (CONFIG A / B / C ...)
+  function handleConfigTabKeyDown(e: React.KeyboardEvent<HTMLButtonElement>, index: number) {
+    const count = activeGroupConfigs.length;
+    if (count <= 1) return;
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") nextIdx = (index + 1) % count;
+    else if (e.key === "ArrowLeft") nextIdx = (index - 1 + count) % count;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = count - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const targetCfg = activeGroupConfigs[nextIdx];
+      if (targetCfg) {
+        selectBuild(targetCfg.build).catch(() => {});
+        const btn = configTabRefs.current[nextIdx];
+        btn?.focus();
+        btn?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
     }
   }
 
@@ -1341,17 +1860,17 @@ export default function ShowcaseHub({
         </div>
       </div>
 
-      {/* Main Split Workspace: Build Cards List + Overframe Inspector & Editor */}
+      {/* Main Split Workspace: Unique Arsenal Gear List + Config A/B/C Inspector & Editor */}
       <div
         className="showcase-grid"
         style={{
           display: "grid",
-          gridTemplateColumns: "minmax(300px, 410px) minmax(0, 1fr)",
+          gridTemplateColumns: "minmax(270px, 340px) minmax(0, 1fr)",
           gap: "1.2rem",
           alignItems: "start",
         }}
       >
-        {/* Left Column: Build Cards List */}
+        {/* Left Column: Unique Arsenal Gear List (1 card per Warframe / Weapon) */}
         <div className="panel" style={{ padding: "0.95rem", maxHeight: "82vh", overflowY: "auto" }}>
           <div
             style={{
@@ -1362,21 +1881,21 @@ export default function ShowcaseHub({
               marginBottom: "0.75rem",
             }}
           >
-            <h2 className="panel-title" style={{ margin: 0, fontSize: "0.94rem" }}>
-              Builds ({displayedBuilds.length})
+            <h2 className="panel-title" style={{ margin: 0, fontSize: "0.92rem" }}>
+              Arsenal ({gearGroups.length} items · {totalMatchingConfigs.toLocaleString()} configs)
             </h2>
-            <span className="mono" style={{ fontSize: "0.74rem", color: "var(--text-muted)" }}>
-              Showing {paginatedBuilds.length}
+            <span className="mono" style={{ fontSize: "0.74rem", color: "var(--text-muted)", flex: "none" }}>
+              Showing {paginatedGroups.length}
             </span>
           </div>
 
           {listLoading ? (
             <div style={{ padding: "1.5rem 0.5rem", color: "var(--text-secondary)", fontSize: "0.86rem" }}>
-              Loading showcase builds...
+              Loading Arsenal loadouts...
             </div>
-          ) : paginatedBuilds.length === 0 ? (
+          ) : paginatedGroups.length === 0 ? (
             <div className="finding-item" style={{ fontSize: "0.84rem", color: "var(--text-secondary)" }}>
-              No builds match the current filters.
+              No Warframes or Weapons match the current filters.
               {ownedOnly && ownedCount === 0 && (
                 <div style={{ marginTop: "0.4rem", color: "var(--amber)" }}>
                   Tip: Import your AlecaFrame inventory first to match owned Warframes &amp; Weapons.
@@ -1385,24 +1904,18 @@ export default function ShowcaseHub({
             </div>
           ) : (
             <div style={{ display: "grid", gap: "0.55rem" }}>
-              {paginatedBuilds.map((b) => {
-                const isSelected = b.build_id === selectedBuildId;
-                const isCurated = b.build_origin === "curated_meta";
-                const isCustom = isCustomOrigin(b.build_origin);
-                const isStale = Boolean(b.patch_stale);
-                const owned = ownedCount > 0 && isOwnedItem(b.entity_name);
-                const metrics = b.computed_metrics ?? {};
-                const sustDps = metrics.sustained_dps;
-                const strPct = metrics.effective_strength_pct;
-                const ehp = metrics.health_ehp;
-                const arcanes = Array.isArray(b.arcanes) ? b.arcanes.slice(0, 2) : [];
+              {paginatedGroups.map((group) => {
+                const isSelected = group.key === selectedGearKey;
+                const owned = ownedCount > 0 && isOwnedItem(group.entity_name);
+                const configSummaryLine = group.builds.map((c) => c.shortLabel).join(" · ");
 
                 return (
                   <button
-                    key={b.build_id}
+                    key={group.key}
                     type="button"
+                    aria-current={isSelected ? "true" : undefined}
                     onClick={() => {
-                      selectBuild(b).catch(() => {});
+                      selectGearGroup(group);
                       if (window.innerWidth < 960) {
                         inspectorRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
                       }
@@ -1424,7 +1937,7 @@ export default function ShowcaseHub({
                       transition: "border-color 140ms ease, background-color 140ms ease",
                     }}
                   >
-                    <EntityThumb name={b.entity_name} size={44} />
+                    <EntityThumb name={group.entity_name} size={44} packReady={packReady} />
 
                     <div style={{ minWidth: 0 }}>
                       <div
@@ -1443,69 +1956,66 @@ export default function ShowcaseHub({
                             overflowWrap: "anywhere",
                           }}
                         >
-                          {b.entity_name}
+                          {group.entity_name}
                         </strong>
                         <span
                           className={
-                            b.tier_rank === "S+"
+                            group.bestTier === "S+"
                               ? "tag tag-gold"
-                              : b.tier_rank === "S"
+                              : group.bestTier === "S"
                                 ? "tag tag-jade"
                                 : "tag"
                           }
                           style={{ fontSize: "0.68rem", fontWeight: 700 }}
                         >
-                          {b.tier_rank}
+                          {group.bestTier}
                         </span>
-                        <span
-                          className={isCurated ? "tag tag-gold" : isCustom ? "tag tag-jade" : "tag"}
-                          style={{ fontSize: "0.64rem" }}
-                        >
-                          {isCurated ? "CURATED META" : isCustom ? "CUSTOM" : "MATH BASELINE"}
-                        </span>
-                        <span className="tag mono" style={{ fontSize: "0.64rem" }}>
-                          {b.forma_count ?? 0}F
-                        </span>
+                        {group.hasCurated && (
+                          <span className="tag tag-gold" style={{ fontSize: "0.62rem" }}>
+                            CURATED
+                          </span>
+                        )}
+                        {group.hasCustom && (
+                          <span className="tag tag-jade" style={{ fontSize: "0.62rem" }}>
+                            CUSTOM
+                          </span>
+                        )}
                         {owned && (
-                          <span className="tag tag-jade" style={{ fontSize: "0.64rem" }}>
+                          <span className="tag tag-jade" style={{ fontSize: "0.62rem" }}>
                             OWNED
                           </span>
                         )}
-                        {isStale && (
+                        <span
+                          className="tag mono"
+                          style={{ fontSize: "0.62rem", color: "var(--text-muted)" }}
+                        >
+                          {group.builds.length} {group.builds.length === 1 ? "Config" : "Configs"}
+                        </span>
+                        {group.hasStale && (
                           <span
                             className="tag tag-warn"
-                            style={{ fontSize: "0.64rem" }}
-                            title={b.patch_stale_reason || "Flagged for patch review"}
+                            style={{ fontSize: "0.62rem" }}
+                            title={group.staleReason || "One or more configs flagged for patch review"}
                           >
-                            NEEDS REVIEW
+                            ● NEEDS REVIEW
                           </span>
                         )}
                       </div>
 
                       <div
                         style={{
-                          fontSize: "0.78rem",
+                          fontSize: "0.75rem",
                           color: "var(--text-secondary)",
                           lineHeight: 1.35,
-                          overflowWrap: "anywhere",
+                          whiteSpace: "nowrap",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
                           marginBottom: "0.3rem",
                         }}
+                        title={configSummaryLine}
                       >
-                        {b.title}
+                        {configSummaryLine}
                       </div>
-
-                      {isStale && b.patch_stale_reason && (
-                        <div
-                          style={{
-                            fontSize: "0.72rem",
-                            color: "var(--amber)",
-                            marginBottom: "0.28rem",
-                            overflowWrap: "anywhere",
-                          }}
-                        >
-                          ⚠ {b.patch_stale_reason}
-                        </div>
-                      )}
 
                       <div
                         style={{
@@ -1517,68 +2027,216 @@ export default function ShowcaseHub({
                           color: "var(--text-muted)",
                         }}
                       >
-                        {b.entity_type === "warframe" && strPct !== undefined ? (
+                        {group.entity_type === "warframe" && group.peakStrength !== undefined ? (
                           <span className="mono" style={{ color: "var(--gold)" }}>
-                            Str {Number(strPct).toFixed(0)}% · EHP {formatDps(ehp)}
+                            Str {group.peakStrength.toFixed(0)}% · EHP {formatDps(group.peakEhp)}
                           </span>
                         ) : (
                           <span className="mono" style={{ color: "var(--gold)" }}>
-                            DPS {formatDps(sustDps)}
+                            Peak DPS {formatDps(group.peakDps)}
                           </span>
                         )}
-                        {arcanes.map((arc, i) => (
+                        {group.topArcane && (
                           <span
-                            key={`${b.build_id}-arc-${i}`}
                             className="tag"
                             style={{ fontSize: "0.64rem", padding: "0.06rem 0.35rem" }}
                           >
-                            {getArcaneName(arc)}
+                            {group.topArcane}
                           </span>
-                        ))}
+                        )}
                       </div>
                     </div>
                   </button>
                 );
               })}
 
-              {visibleCount < displayedBuilds.length && (
+              {visibleCount < gearGroups.length && (
                 <button
                   type="button"
                   className="btn btn-secondary"
                   onClick={() => setVisibleCount((c) => c + PAGE_SIZE)}
                   style={{ width: "100%", marginTop: "0.3rem" }}
                 >
-                  Load More ({displayedBuilds.length - visibleCount} remaining)
+                  Load More ({gearGroups.length - visibleCount} remaining)
                 </button>
               )}
             </div>
           )}
         </div>
 
-        {/* Right Column: Overframe-Style Build Inspector & Interactive Custom Editor */}
+        {/* Right Column: In-Game Warframe Arsenal CONFIG A/B/C Inspector & Interactive Custom Editor */}
         <div ref={inspectorRef} style={{ minWidth: 0 }}>
-          {detailLoading ? (
-            <div className="panel">
-              <p style={{ margin: 0, color: "var(--text-secondary)" }}>Loading full mod loadout &amp; telemetry...</p>
-            </div>
-          ) : detailError ? (
-            <div className="panel">
-              <p className="tag tag-danger" role="alert">
-                {detailError}
-              </p>
-            </div>
-          ) : !shownBuild ? (
+          {activeGroupConfigs.length === 0 && !detailLoading && !detailError ? (
             <div className="panel">
               <p style={{ margin: 0, color: "var(--text-secondary)" }}>
-                Select a build from the list to inspect its 8-slot mod layout, Arcanes, Helminth, Incarnon Evolutions,
-                5 Archon Shards, and 7-Faction × 8-Mission performance matrix.
+                Select a Warframe or Weapon from the Arsenal list to switch between its CONFIG A / B / C loadouts,
+                inspect 8-slot mods, Arcanes, Helminth, Incarnon Evolutions, 5 Archon Shards, and 7-Faction × 8-Mission
+                matrices.
               </p>
             </div>
           ) : (
-            <div style={{ display: "grid", gap: "1.1rem" }}>
-              {/* Inspector Header Panel */}
-              <div className="panel" style={{ marginTop: 0 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: "1.1rem", minWidth: 0 }}>
+              {/* Top Arsenal Config Switcher Bar (CONFIG A / B / C ... + Fork Config) */}
+              {activeGroupConfigs.length > 0 && (
                 <div
+                  className="panel"
+                  style={{
+                    marginTop: 0,
+                    padding: "0.45rem 1rem 0",
+                    display: "flex",
+                    alignItems: "stretch",
+                    justifyContent: "space-between",
+                    gap: "0.75rem",
+                    minWidth: 0,
+                    maxWidth: "100%",
+                  }}
+                >
+                  <div
+                    className="sub-tablist"
+                    role="tablist"
+                    aria-label="Loadout Configs"
+                    style={{
+                      flex: "1 1 0%",
+                      minWidth: 0,
+                      marginBottom: 0,
+                      borderBottom: "none",
+                      gap: "0.2rem",
+                      scrollSnapType: "inline proximity",
+                    }}
+                  >
+                    {activeGroupConfigs.map((cfg, idx) => {
+                      const isTabActive =
+                        cfg.build.build_id === selectedBuildId || (activeGroupConfigs.length === 1 && idx === 0);
+                      const isCuratedCfg = cfg.build.build_origin === "curated_meta";
+                      const isCustomCfg = isCustomOrigin(cfg.build.build_origin);
+                      const isStaleCfg = Boolean(cfg.build.patch_stale);
+
+                      return (
+                        <button
+                          key={cfg.build.build_id}
+                          id={`${configTabIdPrefix}-${idx}`}
+                          ref={(el) => {
+                            configTabRefs.current[idx] = el;
+                          }}
+                          type="button"
+                          role="tab"
+                          className="sub-tab"
+                          aria-selected={isTabActive}
+                          tabIndex={isTabActive ? 0 : -1}
+                          onClick={() => {
+                            selectBuild(cfg.build).catch(() => {});
+                            configTabRefs.current[idx]?.scrollIntoView({
+                              block: "nearest",
+                              inline: "nearest",
+                            });
+                          }}
+                          onKeyDown={(e) => handleConfigTabKeyDown(e, idx)}
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            alignItems: "flex-start",
+                            gap: "0.18rem",
+                            padding: "0.48rem 0.85rem 0.65rem",
+                            textAlign: "left",
+                            scrollSnapAlign: "start",
+                          }}
+                        >
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: "0.35rem",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            <span
+                              className="mono"
+                              style={{
+                                fontSize: "0.78rem",
+                                fontWeight: 700,
+                                letterSpacing: "0.05em",
+                              }}
+                            >
+                              {cfg.configCode}
+                            </span>
+                            <span
+                              className={
+                                isCuratedCfg
+                                  ? "tag tag-gold"
+                                  : isCustomCfg
+                                    ? "tag tag-jade"
+                                    : cfg.build.tier_rank === "S+"
+                                      ? "tag tag-gold"
+                                      : cfg.build.tier_rank === "S"
+                                        ? "tag tag-jade"
+                                        : "tag"
+                              }
+                              style={{ fontSize: "0.58rem", padding: "0.03rem 0.32rem", lineHeight: 1.3 }}
+                            >
+                              {isCuratedCfg ? "★ META" : isCustomCfg ? "CUSTOM" : cfg.build.tier_rank}
+                            </span>
+                            {isStaleCfg && (
+                              <span
+                                aria-label="Needs patch review"
+                                title={cfg.build.patch_stale_reason || "Flagged for patch review"}
+                                style={{ color: "var(--amber)", fontSize: "0.7rem", lineHeight: 1 }}
+                              >
+                                ⚠
+                              </span>
+                            )}
+                          </span>
+                          <span
+                            style={{
+                              fontSize: "0.7rem",
+                              color: isTabActive ? "var(--text-primary)" : "var(--text-muted)",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {cfg.tabSubLabel}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div style={{ display: "flex", alignItems: "center", flex: "none", paddingBottom: "0.45rem" }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={startForkAndEdit}
+                      disabled={!activeBuild || isEditing}
+                      style={{ fontSize: "0.76rem", padding: "0.36rem 0.72rem", whiteSpace: "nowrap" }}
+                    >
+                      + Fork Config
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {detailLoading && !shownBuild ? (
+                <div className="panel" style={{ marginTop: 0 }}>
+                  <p style={{ margin: 0, color: "var(--text-secondary)" }}>
+                    Loading full mod loadout &amp; telemetry...
+                  </p>
+                </div>
+              ) : detailError ? (
+                <div className="panel" style={{ marginTop: 0 }}>
+                  <p className="tag tag-danger" role="alert" style={{ margin: 0 }}>
+                    {detailError}
+                  </p>
+                </div>
+              ) : shownBuild ? (
+                <div
+                  role="tabpanel"
+                  aria-labelledby={`${configTabIdPrefix}-${Math.max(
+                    0,
+                    activeGroupConfigs.findIndex((c) => c.build.build_id === selectedBuildId)
+                  )}`}
+                  style={{ display: "grid", gap: "1.1rem" }}
+                >
+                  {/* Inspector Header Panel */}
+                  <div className="panel" style={{ marginTop: 0 }}>
+                    <div
                   style={{
                     display: "flex",
                     flexWrap: "wrap",
@@ -1588,7 +2246,7 @@ export default function ShowcaseHub({
                   }}
                 >
                   <div style={{ display: "flex", gap: "0.85rem", alignItems: "flex-start", minWidth: 0, flex: "1 1 280px" }}>
-                    <EntityThumb name={shownBuild.entity_name} size={56} />
+                    <EntityThumb name={shownBuild.entity_name} size={56} packReady={packReady} />
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", flexWrap: "wrap", gap: "0.35rem", alignItems: "center", marginBottom: "0.3rem" }}>
                         <span className="tag tag-gold" style={{ fontWeight: 700 }}>
@@ -2329,6 +2987,8 @@ export default function ShowcaseHub({
                   </div>
                 </div>
               )}
+                </div>
+              ) : null}
             </div>
           )}
         </div>

@@ -13,7 +13,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import duckdb
+try:
+    import duckdb
+except ImportError:
+    duckdb = None  # type: ignore[assignment]
 
 try:
     import pysqlite3 as sqlite3

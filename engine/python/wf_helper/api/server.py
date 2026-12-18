@@ -22,13 +22,6 @@ from wf_helper.companion.tools import decode_build_code, encode_build_code
 from wf_helper.damage_calc import ENEMY_PRESETS, FullLoadoutSpec, simulate_full_loadout
 from wf_helper.db.master_schema import open_master_db
 from wf_helper.db.schema import open_core_db
-from wf_helper.ingest.pack_manager import (
-    install_offline_bundle,
-    package_offline_bundle,
-    seed_curated_guides_and_embed,
-)
-from wf_helper.ingest.wfcd_ingestor import sync_wfcd_and_drops
-from wf_helper.ingest.wiki_ingestor import sync_wiki_knowledge
 from wf_helper.intel.patchnote_diff import (
     LANDMARK_MECHANICS_REWORKS,
     check_build_staleness,
@@ -329,6 +322,10 @@ def api_tutor_ask(req: TutorRequest) -> dict[str, Any]:
 
 @app.post("/api/packs/sync")
 def api_sync_and_pack(force_download: bool = False) -> dict[str, Any]:
+    from wf_helper.ingest.pack_manager import package_offline_bundle, seed_curated_guides_and_embed
+    from wf_helper.ingest.wfcd_ingestor import sync_wfcd_and_drops
+    from wf_helper.ingest.wiki_ingestor import sync_wiki_knowledge
+
     c1 = sync_wfcd_and_drops(DB_PATH, DUCK_PATH, RAW_DIR, force_download=force_download)
     c2 = sync_wiki_knowledge(DB_PATH, RAW_DIR, force_download=force_download)
     c3 = seed_curated_guides_and_embed(DB_PATH, use_onnx_embeddings=True)
@@ -338,6 +335,8 @@ def api_sync_and_pack(force_download: bool = False) -> dict[str, Any]:
 
 @app.post("/api/packs/install/{pack_filename}")
 def api_install_pack(pack_filename: str) -> dict[str, Any]:
+    from wf_helper.ingest.pack_manager import install_offline_bundle
+
     pack_path = PACKS_DIR / Path(pack_filename).name
     if not pack_path.exists():
         raise HTTPException(status_code=404, detail=f"Pack not found: {pack_filename}")
@@ -425,7 +424,7 @@ def api_master_showcase(
     origin: str | None = Query(default=None, description="curated_meta | math_baseline"),
     stale_only: bool = Query(default=False),
     q: str | None = Query(default=None),
-    limit: int = Query(default=40, ge=1, le=200),
+    limit: int = Query(default=40, ge=1, le=4000),
 ) -> list[dict[str, Any]]:
     if not MASTER_DB_PATH.exists():
         return []
