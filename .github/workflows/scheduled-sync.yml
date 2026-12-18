@@ -69,6 +69,11 @@ jobs:
           PYTHONPATH: engine/python
         run: python scripts/build_master_database.py --force-download
 
+      - name: Sync Live Warframe.Market Platinum Price Snapshot
+        env:
+          PYTHONPATH: engine/python
+        run: python -m wf_helper.intel.market_pricing
+
       - name: Export Updated Browser Knowledge Packs
         env:
           PYTHONPATH: engine/python
