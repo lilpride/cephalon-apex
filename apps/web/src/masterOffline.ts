@@ -10,8 +10,10 @@
  * `standalone_offline` modes are completely interchangeable.
  */
 
+import { isOnlineAllowed } from "./networkMode";
 import {
   loadCustomBuilds,
+  loadLocalInventory,
   type ShowcaseArcaneEntry,
   type ShowcaseBuildRecord,
   type ShowcaseFactionScore,
@@ -19,6 +21,7 @@ import {
   type ShowcaseMissionScore,
   type ShowcaseModSlot,
   type ShowcaseShardSlot,
+  type TennoInventory,
 } from "./profileStore";
 
 // ---------------------------------------------------------------------------
@@ -169,12 +172,111 @@ export interface CompactShowcaseBuild {
   patch: string;
 }
 
+export interface CompactPriceEntry {
+  slug: string;
+  r0: number;
+  max: number;
+  tradable: boolean;
+  acq: string;
+  src: "wfm_live" | "wfm_snapshot" | "tier_estimate" | "untradable" | string;
+  parts?: string[];
+}
+
+export interface WeeklyNormalCircuitEntry {
+  week_number: number;
+  warframes: string[];
+  priority_pick: string;
+  helminth_subsume: string;
+  lr_notes: string;
+  starts_utc?: string;
+}
+
+export interface WeeklySpCircuitEntry {
+  week_letter: string;
+  weapons: string[];
+  top_2_picks: string[];
+  meta_notes: string;
+  starts_utc?: string;
+}
+
+export interface WeeklyArchonEntry {
+  boss: string;
+  shard: string;
+  shard_color: string;
+  faction: string;
+  meta_tip: string;
+  starts_utc?: string;
+}
+
+export interface WeeklyTeshinFeaturedEntry {
+  index: number;
+  name: string;
+  cost_se: number;
+  tier: string;
+  verdict: string;
+  starts_utc?: string;
+  live_verified?: boolean;
+}
+
+export interface WeeklyTeshinShopItem {
+  id: string;
+  name: string;
+  unit_cost: number;
+  max_qty: number;
+  max_total: number;
+  default_checked: boolean;
+  default_qty: number;
+  category: string;
+  notes: string;
+}
+
+export interface WeeklyVendorInfo {
+  id: string;
+  vendor: string;
+  location: string;
+  reset_cadence: string;
+  currency: string;
+  items: string[];
+  priority_tip: string;
+}
+
+export interface WeeklyShardChecklistItem {
+  id: string;
+  source: string;
+  shards: string;
+  cost_or_requirement: string;
+  reset: string;
+  priority: string;
+}
+
+export interface WeeklyAnchorData {
+  anchor_monday_utc: string;
+  baro_anchor_arrival_utc: string;
+  baro_anchor_relay: string;
+  baro_relays: string[];
+  anchor_indices: {
+    normal_circuit: number;
+    sp_circuit: number;
+    archon_hunt: number;
+    teshin: number;
+  };
+  circuit_normal_11w: WeeklyNormalCircuitEntry[];
+  circuit_sp_incarnon_8w: WeeklySpCircuitEntry[];
+  archon_hunt_3w: WeeklyArchonEntry[];
+  teshin_rotation_8w: WeeklyTeshinFeaturedEntry[];
+  teshin_weekly_capped_items: WeeklyTeshinShopItem[];
+  weekly_vendors: WeeklyVendorInfo[];
+  weekly_archon_shard_checklist: WeeklyShardChecklistItem[];
+}
+
 export interface MasterBrowserPack {
   pack_format: string;
   generated_utc: string;
   latest_patch: string;
   summary: Record<string, number>;
   images: Record<string, string>;
+  prices?: Record<string, CompactPriceEntry>;
+  weekly_anchor?: WeeklyAnchorData;
   warframes: CompactMasterWarframe[];
   weapons: CompactMasterWeapon[];
   shards: CompactMasterShard[];
@@ -191,6 +293,7 @@ export interface MasterBrowserPack {
 // ---------------------------------------------------------------------------
 
 const STORAGE_ARCH_LIVE = "cephalon_apex_arch_live_v1";
+const STORAGE_WEEKLY_LIVE = "cephalon_apex_weekly_live_v1";
 const WF_CDN_IMG_BASE = "https://cdn.warframestat.us/img/";
 
 let cachedMasterPack: MasterBrowserPack | null = null;
@@ -198,8 +301,10 @@ let masterPackPromise: Promise<MasterBrowserPack> | null = null;
 
 interface MasterIndexes {
   imagesLower: Map<string, string>;
+  pricesLower: Map<string, CompactPriceEntry>;
   warframesByLower: Map<string, CompactMasterWarframe>;
   weaponsByLower: Map<string, CompactMasterWeapon>;
+  modsByLower: Map<string, CompactMasterMod>;
   arcanesByLower: Map<string, CompactMasterArcane>;
   buildsById: Map<string, CompactShowcaseBuild>;
   buildsByEntityLower: Map<string, CompactShowcaseBuild[]>;
@@ -213,6 +318,13 @@ function buildIndexes(pack: MasterBrowserPack): MasterIndexes {
     imagesLower.set(name.trim().toLowerCase(), img);
   }
 
+  const pricesLower = new Map<string, CompactPriceEntry>();
+  for (const [name, entry] of Object.entries(pack.prices || {})) {
+    if (entry && typeof entry === "object") {
+      pricesLower.set(name.trim().toLowerCase(), entry);
+    }
+  }
+
   const warframesByLower = new Map<string, CompactMasterWarframe>();
   for (const wf of pack.warframes || []) {
     warframesByLower.set(wf.name.trim().toLowerCase(), wf);
@@ -221,6 +333,14 @@ function buildIndexes(pack: MasterBrowserPack): MasterIndexes {
   const weaponsByLower = new Map<string, CompactMasterWeapon>();
   for (const wep of pack.weapons || []) {
     weaponsByLower.set(wep.name.trim().toLowerCase(), wep);
+  }
+
+  const modsByLower = new Map<string, CompactMasterMod>();
+  for (const mod of pack.mods_lookup || []) {
+    const key = mod.name.trim().toLowerCase();
+    if (!modsByLower.has(key)) {
+      modsByLower.set(key, mod);
+    }
   }
 
   const arcanesByLower = new Map<string, CompactMasterArcane>();
@@ -240,8 +360,10 @@ function buildIndexes(pack: MasterBrowserPack): MasterIndexes {
 
   return {
     imagesLower,
+    pricesLower,
     warframesByLower,
     weaponsByLower,
+    modsByLower,
     arcanesByLower,
     buildsById,
     buildsByEntityLower,
@@ -255,6 +377,7 @@ function emptyMasterPack(): MasterBrowserPack {
     latest_patch: "2026.12",
     summary: {},
     images: {},
+    prices: {},
     warframes: [],
     weapons: [],
     shards: [],
@@ -343,6 +466,10 @@ export async function getMasterPack(): Promise<MasterBrowserPack> {
   return masterPackPromise;
 }
 
+export function getMasterPackSync(): MasterBrowserPack | null {
+  return cachedMasterPack;
+}
+
 function getIndexes(pack: MasterBrowserPack): MasterIndexes {
   if (!cachedIndexes) {
     cachedIndexes = buildIndexes(pack);
@@ -370,11 +497,15 @@ export function resolveEntityImage(
   if (!img) {
     return { primary: null, fallback: null };
   }
+  const allowExternal = isOnlineAllowed();
   if (mode === "pc_daemon" || localMediaAvailable === true) {
     return {
       primary: `/media/items/${img}`,
-      fallback: `${WF_CDN_IMG_BASE}${img}`,
+      fallback: allowExternal ? `${WF_CDN_IMG_BASE}${img}` : null,
     };
+  }
+  if (!allowExternal) {
+    return { primary: null, fallback: null };
   }
   return {
     primary: `${WF_CDN_IMG_BASE}${img}`,
@@ -544,8 +675,9 @@ const TIER_SORT_ORDER: Record<string, number> = {
 
 function originSortOrder(origin: string): number {
   const low = (origin || "").toLowerCase();
-  if (low === "user_custom") return 0;
-  if (low === "curated_meta") return 1;
+  if (low === "curated_meta") return 0;
+  if (low === "user_custom") return 0.5;
+  if (low === "community_meta") return 1;
   return 2;
 }
 
@@ -683,7 +815,8 @@ async function fetchArchimedeaLiveOfflineAware(
   let source = "manual_fallback";
   let fetchedUtc = nowIso;
 
-  if (online && typeof fetch !== "undefined") {
+  const effectiveOnline = online && isOnlineAllowed();
+  if (effectiveOnline && typeof fetch !== "undefined") {
     const urls = ["https://api.warframestat.us/pc/archimedea", "https://api.warframestat.us/pc/"];
     for (const url of urls) {
       const controller = new AbortController();
@@ -3405,18 +3538,2603 @@ function solveArchimedeaWeekOffline(pack: MasterBrowserPack, rawReq: ArchimedeaW
 }
 
 // ---------------------------------------------------------------------------
-// Unified `/api/master/*` Offline Router
+// Weekly Rotations Dashboard & Steel Essence Budget Calculator
+// (mirrors wf_helper/intel/weekly_rotations.py)
+// ---------------------------------------------------------------------------
+
+const MS_PER_DAY = 86_400_000;
+const MS_PER_WEEK = 7 * MS_PER_DAY;
+const BARO_STAY_MS = 48 * 3_600_000;
+const BARO_CYCLE_MS = 14 * MS_PER_DAY;
+
+const DEFAULT_BARO_RELAYS = [
+  "Kronia Relay (Saturn)",
+  "Orcus Relay (Pluto)",
+  "Larunda Relay (Mercury)",
+  "Strata Relay (Earth)",
+];
+
+const BARO_DUCAT_PREP_CHECKLIST = [
+  "Target 1,500-2,500 Ducats + 1,000,000 Credits before Friday 14:00 UTC arrival.",
+  "Crack Steel Path Omnia Fissures (Lua Conjunction Survival / Void Cascade) to farm Ducats, Steel Essence & Arcanes simultaneously.",
+  "Prioritize meta Primed Mods (Primed Bane/Smite/Expel, Primed Flow/Continuity, Primed Target Cracker/Ravage/Heated Charge, Primed Firestorm/Fulmination) and Prisma/Baro MR weapons (Prisma Angstrum, Prisma Lenz, Gotva Prime).",
+  "Buy 1x Sands of Inaros Blueprint (100 Ducats) if you still need Inaros MR XP & Helminth subsume.",
+];
+
+const DEFAULT_WEEKLY_ANCHOR: WeeklyAnchorData = {
+  anchor_monday_utc: "2026-12-14T00:00:00Z",
+  baro_anchor_arrival_utc: "2026-12-25T14:00:00Z",
+  baro_anchor_relay: "Kronia Relay (Saturn)",
+  baro_relays: DEFAULT_BARO_RELAYS,
+  anchor_indices: { normal_circuit: 2, sp_circuit: 6, archon_hunt: 0, teshin: 5 },
+  circuit_normal_11w: [
+    { week_number: 1, warframes: ["Excalibur", "Trinity", "Ember"], priority_pick: "Trinity", helminth_subsume: "Trinity -> Well of Life | Ember -> Fire Blast (75% AoE armor strip) | Excalibur -> Radial Blind", lr_notes: "Pick Trinity if you haven't farmed Ambulas beacons yet (huge time-saver for MR & Helminth). Otherwise Ember for Fire Blast." },
+    { week_number: 2, warframes: ["Loki", "Mag", "Rhino"], priority_pick: "Rhino", helminth_subsume: "Rhino -> Roar (S+ universal faction multiplier, double-dips DoTs!) | Mag -> Pull | Loki -> Decoy", lr_notes: "Rhino's Roar is the single highest-impact Helminth subsume in Warframe. Grab Rhino immediately if Roar is not subsumed yet." },
+    { week_number: 3, warframes: ["Ash", "Frost", "Nyx"], priority_pick: "Ash", helminth_subsume: "Ash -> Shuriken (100% armor strip w/ Seeking Shuriken) | Frost -> Ice Wave | Nyx -> Mind Control", lr_notes: "Ash parts normally lock behind Corpus Railjack Rotation C — pick Ash to skip the worst base-frame grind in this rotation." },
+    { week_number: 4, warframes: ["Saryn", "Vauban", "Nova"], priority_pick: "Saryn", helminth_subsume: "Nova -> Null Star (up to 75% DR) | Saryn -> Molt (status cleanse + speed) | Vauban -> Tesla Nervos", lr_notes: "Saryn saves Sedna Rathuum Judgement Point farming; Vauban saves 75 Nightwave Creds; Nova gives Null Star Helminth DR." },
+    { week_number: 5, warframes: ["Nekros", "Valkyr", "Oberon"], priority_pick: "Oberon", helminth_subsume: "Oberon -> Smite (Smite Infusion Radiation weapon buff) | Valkyr -> Warcry | Nekros -> Terrify (AoE armor strip)", lr_notes: "Oberon parts sit in Earth/Saturn/Veil Railjack caches — Circuit skips a tedious Railjack farm. Nekros's Terrify is also top-tier Helminth." },
+    { week_number: 6, warframes: ["Hydroid", "Mirage", "Limbo"], priority_pick: "Mirage", helminth_subsume: "Mirage -> Eclipse (S+ weapon buff or 75% DR) | Hydroid -> Tempest Barrage (Viral/Corrosive priming) | Limbo -> Banish", lr_notes: "Mirage's Eclipse is mandatory for LR4-6 weapons platforms & speedruns; Tempest Barrage + Viral Tempest is also an S-tier Helminth primer." },
+    { week_number: 7, warframes: ["Mesa", "Chroma", "Atlas"], priority_pick: "Mesa", helminth_subsume: "Mesa -> Shooting Gallery (Muzzle Flash CC) | Chroma -> Elemental Ward | Atlas -> Petrify (Ore Gaze loot)", lr_notes: "Mesa bypasses Mutalist Alad V Nav Coordinate key farming! Atlas also skips the tedious Jordas Golem Archwing boss." },
+    { week_number: 8, warframes: ["Ivara", "Inaros", "Titania"], priority_pick: "Ivara", helminth_subsume: "Ivara -> Quiver (Cloak Arrow invisibility) | Titania -> Spellbind (status immunity) | Inaros -> Desiccation", lr_notes: "Ivara skips Spy Vault RNG across Tier 1-3 Spy nodes; Titania's Spellbind is a premier Primed Sure Footed replacement in Helminth." },
+    { week_number: 9, warframes: ["Nidus", "Octavia", "Harrow"], priority_pick: "Harrow", helminth_subsume: "Harrow -> Condemn (instant Shield Gate + CC) | Nidus -> Larva (grouping) | Octavia -> Resonator", lr_notes: "Harrow skips Defection Rotation C & Kuva Spy; Nidus skips Infested Salvage; Condemn & Larva are both staples for LR4-6 Helminth." },
+    { week_number: 10, warframes: ["Gara", "Khora", "Revenant"], priority_pick: "Khora", helminth_subsume: "Khora -> Ensnare (hard CC + grouping) | Gara -> Spectrorage (Spectrosiphon energy) | Revenant -> Reave", lr_notes: "Khora skips the brutal Sanctuary Onslaught Zone 8 Rotation C grind — easily the #1 time-value pick in all of Normal Circuit." },
+    { week_number: 11, warframes: ["Garuda", "Baruuk", "Hildryn"], priority_pick: "Hildryn", helminth_subsume: "Hildryn -> Pillage (S+ AoE Armor/Shield strip + full shield restore!) | Garuda -> Blood Altar | Baruuk -> Lull", lr_notes: "Hildryn skips Exploiter Orb & Vox Solaris Rank 2 farming AND unlocks Pillage, one of the best Helminth subsumes in the game." },
+  ],
+  circuit_sp_incarnon_8w: [
+    { week_letter: "A", weapons: ["Braton", "Lato", "Skana", "Paris", "Kunai"], top_2_picks: ["Braton", "Lato"], meta_notes: "Braton Prime Incarnon is a reliable SP automatic AoE rifle; Lato Vandal/Prime Incarnon has strong ricochet headshots; Paris Prime shines on Gas/Blast punch-through." },
+    { week_letter: "B", weapons: ["Boar", "Gammacor", "Angstrum", "Gorgon", "Anku"], top_2_picks: ["Boar", "Angstrum"], meta_notes: "Boar Prime Incarnon turns into a 3-target chaining Heat/Status beam monster; Prisma Angstrum Incarnon charges off bodyshots (no headshot required!) and melts crowds." },
+    { week_letter: "C", weapons: ["Bo", "Latron", "Furis", "Furax", "Strun"], top_2_picks: ["Latron", "Furis"], meta_notes: "Loaded S+ week! Latron Prime (Flensing Spikes armor strip + bouncing AoE) & Furis (insane Cascadia Flare pure Heat beam) lead, with Strun Prime (400%+ status Blast) right behind." },
+    { week_letter: "D", weapons: ["Lex", "Magistar", "Boltor", "Bronco", "Ceramic Dagger"], top_2_picks: ["Magistar", "Lex"], meta_notes: "Magistar/Sancti Magistar Incarnon is the undisputed Heavy Slam king; Lex Prime Incarnon fires Catchmoon-style forced-Impact Hemorrhage waves; Ceramic Dagger gives huge initial combo for Secondary Outburst." },
+    { week_letter: "E", weapons: ["Torid", "Dual Toxocyst", "Dual Ichor", "Miter", "Atomos"], top_2_picks: ["Torid", "Dual Toxocyst"], meta_notes: "The single highest-power Incarnon week in Warframe: Torid (bodyshot-charged chaining beam king), Dual Toxocyst (ricochet red-crit headshot shredder), plus Dual Ichor (Toxic Cloud + Melee Influence)." },
+    { week_letter: "F", weapons: ["Ack & Brunt", "Soma", "Vasto", "Nami Solo", "Burston"], top_2_picks: ["Burston", "Nami Solo"], meta_notes: "Burston Prime Incarnon has a 600-round Heat AoE magazine & massive DPS; Nami Solo Incarnon gets 100% Follow-Through + 3m Range for top-tier Melee Influence clearing." },
+    { week_letter: "G", weapons: ["Zylok", "Sibear", "Dread", "Despair", "Hate"], top_2_picks: ["Hate", "Dread"], meta_notes: "Hate Incarnon launches Heat waves and synergizes with Burning Hate + Tennokai/Influence; Dread Incarnon fires wide high-crit energy arcs with Unseen Dread stealth bonuses." },
+    { week_letter: "H", weapons: ["Dera", "Sybaris", "Cestra", "Sicarus", "Okina"], top_2_picks: ["Okina", "Sybaris"], meta_notes: "Okina Prime Incarnon spawns homing Cold spectral daggers for effortless Melee Influence nuking; Sybaris Prime Incarnon applies forced Blast procs on burst fire; Sicarus Prime is a sleeper Secondary shredder." },
+  ],
+  archon_hunt_3w: [
+    { boss: "Archon Boreal", shard: "Azure Archon Shard", shard_color: "Azure", faction: "Narmer", meta_tip: "Boreal uses a spherical Scream barrier — jump/roll inside or interrupt with Operator/high-burst Felarx/Kuva Hek. Azure Shards enable the >=500 Max Energy threshold for Violet Melee CD." },
+    { boss: "Archon Amar", shard: "Crimson Archon Shard", shard_color: "Crimson", faction: "Narmer", meta_tip: "Amar's mirror clones reveal the real boss via weapon/status markers or Primed Animal Instinct radar. Crimson Shards are top priority for +15% Strength / Duration & +37.5% Secondary CC." },
+    { boss: "Archon Nira", shard: "Amber Archon Shard", shard_color: "Amber", faction: "Narmer", meta_tip: "Look away during Nira's Petrifying Gaze and bring Status Immunity (Primed Sure Footed / Mesmer Skin / Spellbind) against Toxin whips. Amber Casting Speed (+37.5% Tau) transforms caster frames." },
+  ],
+  teshin_rotation_8w: [
+    { index: 0, name: "Umbra Forma Blueprint", cost_se: 150, tier: "S+", verdict: "MUST-BUY — rarest Forma in Warframe; only appears once every 8 weeks." },
+    { index: 1, name: "50,000 Kuva", cost_se: 55, tier: "S", verdict: "High efficiency (909 Kuva/SE vs 667 Kuva/SE from the weekly 10k cap)." },
+    { index: 2, name: "Kitgun Riven Mod", cost_se: 75, tier: "C", verdict: "Optional — lowest market demand; skip unless collecting Sporelacer/Vermisplicer." },
+    { index: 3, name: "3x Forma", cost_se: 75, tier: "S+", verdict: "MUST-BUY — 3 pre-built Forma (saves 72h crafting + 35p bundle cost)." },
+    { index: 4, name: "Zaw Riven Mod", cost_se: 75, tier: "B", verdict: "Situational — decent if rolling Exodia Contagion Zaw rivens." },
+    { index: 5, name: "30,000 Endo", cost_se: 150, tier: "A", verdict: "Strong boost for MR16-22 maxing Primed/Galvanized mods; skippable if LR4-6 doing Arena/Bounties." },
+    { index: 6, name: "Rifle Riven Mod", cost_se: 75, tier: "S", verdict: "High value — huge pool of meta Incarnon rifles (Torid, Burston, Latron, Phenmor)." },
+    { index: 7, name: "Shotgun Riven Mod", cost_se: 75, tier: "A", verdict: "Solid value — small pool with strong hits (Strun, Boar, Felarx, Kuva Sobek)." },
+  ],
+  teshin_weekly_capped_items: [
+    { id: "riven_cipher", name: "Veiled Riven Cipher", unit_cost: 20, max_qty: 1, max_total: 20, default_checked: true, default_qty: 1, category: "weekly_capped", notes: "Auto-unveils annoying Riven challenges (1/week cap)." },
+    { id: "kuva_10k", name: "10,000 Kuva", unit_cost: 15, max_qty: 25, max_total: 375, default_checked: false, default_qty: 0, category: "weekly_capped", notes: "Up to 250,000 Kuva/week (25 x 15 SE = 375 SE max)." },
+    { id: "relic_pack", name: "Relic Pack (3x Relics)", unit_cost: 15, max_qty: 25, max_total: 375, default_checked: false, default_qty: 0, category: "weekly_capped", notes: "Save SE for New Prime Access day-1 Relic Pack dumps (25 x 15 SE = 375 SE max)." },
+    { id: "primary_arcane_adapter", name: "Primary Arcane Adapter", unit_cost: 15, max_qty: 5, max_total: 75, default_checked: false, default_qty: 0, category: "optional_repeatable", notes: "Repeatable utility purchase for unlocking Primary weapon arcane slots." },
+    { id: "secondary_arcane_adapter", name: "Secondary Arcane Adapter", unit_cost: 15, max_qty: 5, max_total: 75, default_checked: false, default_qty: 0, category: "optional_repeatable", notes: "Repeatable utility purchase for unlocking Secondary weapon arcane slots." },
+    { id: "stance_forma_bp", name: "Stance Forma Blueprint", unit_cost: 10, max_qty: 5, max_total: 50, default_checked: false, default_qty: 0, category: "optional_repeatable", notes: "Repeatable utility purchase for universal Melee Stance polarity." },
+  ],
+  weekly_vendors: [
+    { id: "iron_wake_palladino", vendor: "Iron Wake (Palladino)", location: "Earth — Iron Wake", reset_cadence: "Weekly (Monday 00:00 UTC)", currency: "Riven Slivers", items: ["2x Veiled Riven Mods (10 Riven Slivers each = 20 Slivers)", "35,000 Kuva (10 Riven Slivers)", "150,000 Credits (5 Riven Slivers)"], priority_tip: "Always grab both Veiled Rivens + 35k Kuva (30 Slivers total) every Monday." },
+    { id: "acrithis_duviri", vendor: "Acrithis (Duviri)", location: "Duviri / Dormizone", reset_cadence: "Weekly (Monday 00:00 UTC)", currency: "Pathos Clamps & Duviri Resources", items: ["Orokin Catalyst / Orokin Reactor Blueprint (rotating)", "Warframe / Weapon Exilus Adapter & Forma Blueprint", "Duviri Arcanes (Secondary Outburst, Primary Blight, Longbow Sharpshot)", "Veiled Riven Mod & Kuva"], priority_tip: "Check every Monday for cheap Catalyst/Reactor BPs and Secondary Outburst arcanes." },
+    { id: "bird3_cavia", vendor: "Bird-3 (Sanctum Anatomica — Cavia)", location: "Deimos — Sanctum Anatomica", reset_cadence: "Weekly (Monday 00:00 UTC)", currency: "30,000 Cavia Standing", items: ["1x Weekly Rotating Archon Shard (Crimson / Amber / Azure)"], priority_tip: "Requires Rank 5 Cavia; run quick Tier 5 Albrechts Labs bounties or turn in Voca for effortless weekly shards." },
+    { id: "ergo_glast", vendor: "Ergo Glast (Perrin Sequence)", location: "Any Relay — Perrin Sequence Room", reset_cadence: "Every 4 Days (00:00 UTC)", currency: "40 Corrupted Holokeys each", items: ["Tenet Agendus / Exec / Grigori / Livia / Ferrox (rotating valence element & %)"], priority_tip: "Wait for >=52% valence bonus (especially 55-60% Toxin/Magnetic/Electric) so 1 Valence Fusion reaches 60% max!" },
+    { id: "hollvania_calendar_eleanor", vendor: "1999 Höllvania Calendar / Eleanor", location: "Höllvania Central Mall (1999)", reset_cadence: "Weekly Calendar (Monday 00:00 UTC) + Coda Weapons Every 4 Days", currency: "Hex Calendar Tasks & Live Heartcells", items: ["Weekly Hex Calendar Rewards: Archon Shards, Arcane Adapters, Exilus, Omni Forma, Built Forma, Boosters", "Eleanor Coda Weapon Shop (4-day rotating valence elements & percentages — 10 Live Heartcells each)"], priority_tip: "Clear the 1999 Calendar weekly for guaranteed free Archon Shards & Omni Forma; inspect Eleanor every 4 days for >=52% Coda valence rolls." },
+    { id: "nightwave", vendor: "Nightwave", location: "Orbiter Radio / Pause Menu", reset_cadence: "Weekly (Monday 00:00 UTC)", currency: "Nightwave Creds", items: ["Weekly & Elite Weekly Acts (4,500 & 7,000 Standing)", "Cred Offerings: Nitain Extract (15 Creds/5x), Orokin Catalyst/Reactor (75 Creds), Aura Mods (Corrosive Projection, Brief Respite, Combat Discipline, Growing Power)"], priority_tip: "Never spend Creds on Catalysts/Reactors unless swimming in Creds — Aura mods sell for 20-35p (more efficient plat-per-Cred than 20p potatoes)." },
+  ],
+  weekly_archon_shard_checklist: [
+    { id: "archon_hunt", source: "Archon Hunt", shards: "1 Archon Shard (20% -> 100% Tauforged pity)", cost_or_requirement: "3 Narmer missions + Showdown", reset: "Monday 00:00 UTC", priority: "S+" },
+    { id: "bird3_cavia", source: "Bird-3 (Cavia — Sanctum Anatomica)", shards: "1 Archon Shard (weekly rotating color)", cost_or_requirement: "30,000 Cavia Standing (Rank 5)", reset: "Monday 00:00 UTC", priority: "S+" },
+    { id: "netracells", source: "Netracells (Tagfer — Sanctum Anatomica)", shards: "Up to 5/5 weekly Search Pulses (share pool w/ EDA)", cost_or_requirement: "1 Search Pulse per run (1 if running EDA + ETA)", reset: "Monday 00:00 UTC", priority: "S" },
+    { id: "eda", source: "Elite Deep Archimedea (EDA)", shards: "5 reward rolls (high Tauforged Shard + Melee Duplicate/Crescendo odds)", cost_or_requirement: "2 Search Pulses + 34+ Research Points", reset: "Monday 00:00 UTC", priority: "S+" },
+    { id: "eta", source: "Elite Temporal Archimedea (ETA — 1999 Höllvania)", shards: "5 reward rolls (Archon Shards, Peely Pix, Omni Forma, 1999 Arcanes)", cost_or_requirement: "2 Search Pulses + 34+ Research Points", reset: "Monday 00:00 UTC", priority: "S+" },
+  ],
+};
+
+function posMod(a: number, n: number): number {
+  return ((a % n) + n) % n;
+}
+
+function isoZ(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function parseIsoUtcMs(raw: unknown): number | null {
+  if (!raw || typeof raw !== "string") return null;
+  const ms = Date.parse(raw.trim());
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function formatCountdownMs(deltaMs: number): string {
+  const totalSec = Math.max(0, Math.floor(deltaMs / 1000));
+  const days = Math.floor(totalSec / 86400);
+  const remDay = totalSec % 86400;
+  const hours = Math.floor(remDay / 3600);
+  const minutes = Math.floor((remDay % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h ${minutes}m`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  return `${minutes}m`;
+}
+
+function resolveWeeklyAnchor(pack: MasterBrowserPack): WeeklyAnchorData {
+  const wa = pack.weekly_anchor;
+  if (!wa) return DEFAULT_WEEKLY_ANCHOR;
+  return {
+    anchor_monday_utc: wa.anchor_monday_utc || DEFAULT_WEEKLY_ANCHOR.anchor_monday_utc,
+    baro_anchor_arrival_utc: wa.baro_anchor_arrival_utc || DEFAULT_WEEKLY_ANCHOR.baro_anchor_arrival_utc,
+    baro_anchor_relay: wa.baro_anchor_relay || DEFAULT_WEEKLY_ANCHOR.baro_anchor_relay,
+    baro_relays:
+      Array.isArray(wa.baro_relays) && wa.baro_relays.length > 0 ? wa.baro_relays : DEFAULT_WEEKLY_ANCHOR.baro_relays,
+    anchor_indices: {
+      normal_circuit: wa.anchor_indices?.normal_circuit ?? DEFAULT_WEEKLY_ANCHOR.anchor_indices.normal_circuit,
+      sp_circuit: wa.anchor_indices?.sp_circuit ?? DEFAULT_WEEKLY_ANCHOR.anchor_indices.sp_circuit,
+      archon_hunt: wa.anchor_indices?.archon_hunt ?? DEFAULT_WEEKLY_ANCHOR.anchor_indices.archon_hunt,
+      teshin: wa.anchor_indices?.teshin ?? DEFAULT_WEEKLY_ANCHOR.anchor_indices.teshin,
+    },
+    circuit_normal_11w:
+      Array.isArray(wa.circuit_normal_11w) && wa.circuit_normal_11w.length > 0
+        ? wa.circuit_normal_11w
+        : DEFAULT_WEEKLY_ANCHOR.circuit_normal_11w,
+    circuit_sp_incarnon_8w:
+      Array.isArray(wa.circuit_sp_incarnon_8w) && wa.circuit_sp_incarnon_8w.length > 0
+        ? wa.circuit_sp_incarnon_8w
+        : DEFAULT_WEEKLY_ANCHOR.circuit_sp_incarnon_8w,
+    archon_hunt_3w:
+      Array.isArray(wa.archon_hunt_3w) && wa.archon_hunt_3w.length > 0
+        ? wa.archon_hunt_3w
+        : DEFAULT_WEEKLY_ANCHOR.archon_hunt_3w,
+    teshin_rotation_8w:
+      Array.isArray(wa.teshin_rotation_8w) && wa.teshin_rotation_8w.length > 0
+        ? wa.teshin_rotation_8w
+        : DEFAULT_WEEKLY_ANCHOR.teshin_rotation_8w,
+    teshin_weekly_capped_items:
+      Array.isArray(wa.teshin_weekly_capped_items) && wa.teshin_weekly_capped_items.length > 0
+        ? wa.teshin_weekly_capped_items
+        : DEFAULT_WEEKLY_ANCHOR.teshin_weekly_capped_items,
+    weekly_vendors:
+      Array.isArray(wa.weekly_vendors) && wa.weekly_vendors.length > 0
+        ? wa.weekly_vendors
+        : DEFAULT_WEEKLY_ANCHOR.weekly_vendors,
+    weekly_archon_shard_checklist:
+      Array.isArray(wa.weekly_archon_shard_checklist) && wa.weekly_archon_shard_checklist.length > 0
+        ? wa.weekly_archon_shard_checklist
+        : DEFAULT_WEEKLY_ANCHOR.weekly_archon_shard_checklist,
+  };
+}
+
+function computeTeshinHonors(anchor: WeeklyAnchorData, nowMs: number) {
+  const anchorMondayMs = parseIsoUtcMs(anchor.anchor_monday_utc) ?? Date.parse("2026-12-14T00:00:00Z");
+  const delta = Math.floor((nowMs - anchorMondayMs) / MS_PER_WEEK);
+  const weekStartMs = anchorMondayMs + delta * MS_PER_WEEK;
+  const nextResetMs = weekStartMs + MS_PER_WEEK;
+  const sched = anchor.teshin_rotation_8w;
+  const idx = posMod(anchor.anchor_indices.teshin + delta, sched.length);
+  const featured: WeeklyTeshinFeaturedEntry = { ...sched[idx] };
+
+  const weeklyShopItems: WeeklyTeshinShopItem[] = [
+    {
+      id: "featured_weekly",
+      name: `Weekly Featured: ${featured.name}`,
+      unit_cost: Math.trunc(featured.cost_se),
+      max_qty: 1,
+      max_total: Math.trunc(featured.cost_se),
+      default_checked: true,
+      default_qty: 1,
+      category: "weekly_rotating",
+      notes: featured.verdict,
+    },
+    ...anchor.teshin_weekly_capped_items.map((item) => ({ ...item })),
+  ];
+
+  const allWeeklyCapMaxCost = weeklyShopItems
+    .filter((i) => i.category === "weekly_rotating" || i.category === "weekly_capped")
+    .reduce((sum, i) => sum + Math.trunc(i.max_total), 0);
+
+  const upcoming: WeeklyTeshinFeaturedEntry[] = [];
+  for (let offset = 1; offset <= 4; offset++) {
+    const uIdx = posMod(idx + offset, sched.length);
+    upcoming.push({ ...sched[uIdx], starts_utc: isoZ(weekStartMs + offset * MS_PER_WEEK) });
+  }
+
+  return {
+    cycle_length_weeks: sched.length,
+    current_index: idx,
+    week_start_utc: isoZ(weekStartMs),
+    next_reset_utc: isoZ(nextResetMs),
+    countdown_text: formatCountdownMs(nextResetMs - nowMs),
+    featured_item: featured,
+    weekly_shop_items: weeklyShopItems,
+    all_weekly_cap_max_cost: allWeeklyCapMaxCost,
+    upcoming,
+    schedule: sched.map((x) => ({ ...x })),
+    live_expiry: undefined as string | undefined,
+  };
+}
+
+function applyWeeklyLiveOverlay(
+  dashboard: Record<string, unknown>,
+  liveData: Record<string, unknown>,
+  nowMs: number
+): void {
+  // 1. Steel Path live reward overlay
+  const sp = liveData.steelPath as Record<string, unknown> | undefined;
+  const teshin = dashboard.teshin_honors as ReturnType<typeof computeTeshinHonors>;
+  if (sp && typeof sp === "object") {
+    const curReward = sp.currentReward as Record<string, unknown> | undefined;
+    if (curReward && typeof curReward === "object" && curReward.name) {
+      const cost = Math.trunc(Number(curReward.cost) || teshin.featured_item.cost_se);
+      const name = String(curReward.name);
+      teshin.featured_item.name = name;
+      teshin.featured_item.cost_se = cost;
+      teshin.featured_item.live_verified = true;
+      for (const item of teshin.weekly_shop_items) {
+        if (item.id === "featured_weekly") {
+          item.name = `Weekly Featured: ${name}`;
+          item.unit_cost = cost;
+          item.max_total = cost;
+        }
+      }
+      teshin.all_weekly_cap_max_cost = teshin.weekly_shop_items
+        .filter((i) => i.category === "weekly_rotating" || i.category === "weekly_capped")
+        .reduce((sum, i) => sum + Math.trunc(i.max_total), 0);
+    }
+    if (sp.expiry) {
+      teshin.live_expiry = String(sp.expiry);
+    }
+  }
+
+  // 2. Duviri live mood & circuit choices overlay
+  const duviri = liveData.duviriCycle as Record<string, unknown> | undefined;
+  if (duviri && typeof duviri === "object") {
+    dashboard.duviri_live_mood = {
+      state: String(duviri.state || ""),
+      expiry: String(duviri.expiry || ""),
+    };
+    if (Array.isArray(duviri.choices)) {
+      const spCircuit = dashboard.steel_path_circuit as { current: WeeklySpCircuitEntry; live_verified?: boolean };
+      const normCircuit = dashboard.normal_circuit as { current: WeeklyNormalCircuitEntry; live_verified?: boolean };
+      for (const ch of duviri.choices) {
+        if (!ch || typeof ch !== "object") continue;
+        const rec = ch as Record<string, unknown>;
+        const cat = String(rec.category || "").toLowerCase();
+        const items = Array.isArray(rec.choices) ? rec.choices.filter(Boolean).map(String) : [];
+        if (items.length === 0) continue;
+        if (cat.includes("hard") || cat.includes("steel")) {
+          spCircuit.current.weapons = items;
+          spCircuit.live_verified = true;
+        } else if (cat.includes("normal")) {
+          normCircuit.current.warframes = items;
+          normCircuit.live_verified = true;
+        }
+      }
+    }
+  }
+
+  // 3. Archon Hunt live overlay
+  const archon = liveData.archonHunt as Record<string, unknown> | undefined;
+  if (archon && typeof archon === "object") {
+    const archonBlock = dashboard.archon_hunt as {
+      current: WeeklyArchonEntry;
+      missions: Array<{ node: string; type: string }>;
+      live_verified?: boolean;
+      live_expiry?: string;
+    };
+    if (archon.boss) {
+      const bossName = String(archon.boss);
+      archonBlock.current.boss = bossName;
+      const bLow = bossName.toLowerCase();
+      if (bLow.includes("boreal")) {
+        archonBlock.current.shard = "Azure Archon Shard";
+        archonBlock.current.shard_color = "Azure";
+      } else if (bLow.includes("amar")) {
+        archonBlock.current.shard = "Crimson Archon Shard";
+        archonBlock.current.shard_color = "Crimson";
+      } else if (bLow.includes("nira")) {
+        archonBlock.current.shard = "Amber Archon Shard";
+        archonBlock.current.shard_color = "Amber";
+      }
+      archonBlock.live_verified = true;
+    }
+    if (Array.isArray(archon.missions)) {
+      archonBlock.missions = archon.missions
+        .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
+        .map((m) => ({
+          node: String(m.node || ""),
+          type: String(m.type || ""),
+        }));
+    }
+    if (archon.expiry) {
+      archonBlock.live_expiry = String(archon.expiry);
+    }
+  }
+
+  // 4. Baro Ki'Teer live overlay
+  const baro = liveData.voidTrader as Record<string, unknown> | undefined;
+  if (baro && typeof baro === "object") {
+    const baroBlock = dashboard.baro_kiteer as {
+      is_active: boolean;
+      countdown_text: string;
+      next_arrival_utc: string;
+      next_departure_utc: string;
+      relay: string;
+      inventory: Array<{ item: string; ducats: number; credits: number }>;
+      ducat_prep_checklist: string[];
+      live_verified?: boolean;
+    };
+    const active = Boolean(baro.active);
+    baroBlock.is_active = active;
+    if (baro.location) {
+      baroBlock.relay = String(baro.location);
+    }
+    if (baro.activation) {
+      const actMs = parseIsoUtcMs(String(baro.activation));
+      if (actMs !== null) {
+        baroBlock.next_arrival_utc = isoZ(actMs);
+        if (!active && actMs > nowMs) {
+          baroBlock.countdown_text = `Arrives in ${formatCountdownMs(actMs - nowMs)}`;
+        }
+      }
+    }
+    if (baro.expiry) {
+      const expMs = parseIsoUtcMs(String(baro.expiry));
+      if (expMs !== null) {
+        baroBlock.next_departure_utc = isoZ(expMs);
+        if (active && expMs > nowMs) {
+          baroBlock.countdown_text = `Leaves in ${formatCountdownMs(expMs - nowMs)}`;
+        }
+      }
+    }
+    if (Array.isArray(baro.inventory)) {
+      baroBlock.inventory = baro.inventory
+        .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === "object" && (e as Record<string, unknown>).item))
+        .map((e) => ({
+          item: String(e.item || ""),
+          ducats: Math.trunc(Number(e.ducats) || 0),
+          credits: Math.trunc(Number(e.credits) || 0),
+        }));
+    }
+    baroBlock.live_verified = true;
+  }
+
+  // 5. Nightwave live overlay
+  const nw = liveData.nightwave as Record<string, unknown> | undefined;
+  if (nw && typeof nw === "object") {
+    const activeActs: Array<{
+      title: string;
+      desc: string;
+      reputation: number;
+      is_elite: boolean;
+      is_daily: boolean;
+    }> = [];
+    if (Array.isArray(nw.activeChallenges)) {
+      for (const ch of nw.activeChallenges.slice(0, 15)) {
+        if (!ch || typeof ch !== "object") continue;
+        const rec = ch as Record<string, unknown>;
+        if (!rec.title) continue;
+        activeActs.push({
+          title: String(rec.title),
+          desc: String(rec.desc || ""),
+          reputation: Math.trunc(Number(rec.reputation) || 0),
+          is_elite: Boolean(rec.isElite),
+          is_daily: Boolean(rec.isDaily),
+        });
+      }
+    }
+    dashboard.nightwave_live = {
+      season: nw.season ?? null,
+      tag: String(nw.tag || ""),
+      active_challenges: activeActs,
+    };
+  }
+}
+
+async function fetchJsonAbortable(url: string, timeoutMs = 4000): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getWeeklyDashboardOffline(pack: MasterBrowserPack, online: boolean): Promise<Record<string, unknown>> {
+  const nowMs = Date.now();
+  const anchor = resolveWeeklyAnchor(pack);
+  const anchorMondayMs = parseIsoUtcMs(anchor.anchor_monday_utc) ?? Date.parse("2026-12-14T00:00:00Z");
+  const delta = Math.floor((nowMs - anchorMondayMs) / MS_PER_WEEK);
+  const weekStartMs = anchorMondayMs + delta * MS_PER_WEEK;
+  const nextResetMs = weekStartMs + MS_PER_WEEK;
+
+  // 1. Normal Duviri Circuit (11-week cycle)
+  const normSched = anchor.circuit_normal_11w;
+  const normIdx = posMod(anchor.anchor_indices.normal_circuit + delta, normSched.length);
+  const normUpcoming: WeeklyNormalCircuitEntry[] = [];
+  for (let offset = 1; offset <= 4; offset++) {
+    const uIdx = posMod(normIdx + offset, normSched.length);
+    normUpcoming.push({ ...normSched[uIdx], warframes: [...normSched[uIdx].warframes], starts_utc: isoZ(weekStartMs + offset * MS_PER_WEEK) });
+  }
+  const normalCircuit = {
+    cycle_length_weeks: normSched.length,
+    current_index: normIdx,
+    week_start_utc: isoZ(weekStartMs),
+    next_reset_utc: isoZ(nextResetMs),
+    countdown_text: formatCountdownMs(nextResetMs - nowMs),
+    current: { ...normSched[normIdx], warframes: [...normSched[normIdx].warframes] },
+    upcoming: normUpcoming,
+    schedule: normSched.map((x) => ({ ...x, warframes: [...x.warframes] })),
+  };
+
+  // 2. Steel Path Duviri Circuit (8-week Incarnon cycle A-H)
+  const spSched = anchor.circuit_sp_incarnon_8w;
+  const spIdx = posMod(anchor.anchor_indices.sp_circuit + delta, spSched.length);
+  const spUpcoming: WeeklySpCircuitEntry[] = [];
+  for (let offset = 1; offset <= 4; offset++) {
+    const uIdx = posMod(spIdx + offset, spSched.length);
+    spUpcoming.push({
+      ...spSched[uIdx],
+      weapons: [...spSched[uIdx].weapons],
+      top_2_picks: [...spSched[uIdx].top_2_picks],
+      starts_utc: isoZ(weekStartMs + offset * MS_PER_WEEK),
+    });
+  }
+  const spCircuit = {
+    cycle_length_weeks: spSched.length,
+    current_index: spIdx,
+    week_start_utc: isoZ(weekStartMs),
+    next_reset_utc: isoZ(nextResetMs),
+    countdown_text: formatCountdownMs(nextResetMs - nowMs),
+    current: {
+      ...spSched[spIdx],
+      weapons: [...spSched[spIdx].weapons],
+      top_2_picks: [...spSched[spIdx].top_2_picks],
+    },
+    upcoming: spUpcoming,
+    schedule: spSched.map((x) => ({ ...x, weapons: [...x.weapons], top_2_picks: [...x.top_2_picks] })),
+  };
+
+  // 3. Archon Hunt (3-week cycle)
+  const archSched = anchor.archon_hunt_3w;
+  const archIdx = posMod(anchor.anchor_indices.archon_hunt + delta, archSched.length);
+  const nextArchIdx = posMod(archIdx + 1, archSched.length);
+  const archonHunt = {
+    cycle_length_weeks: archSched.length,
+    current_index: archIdx,
+    week_start_utc: isoZ(weekStartMs),
+    next_reset_utc: isoZ(nextResetMs),
+    countdown_text: formatCountdownMs(nextResetMs - nowMs),
+    current: { ...archSched[archIdx] },
+    next_archon: { ...archSched[nextArchIdx], starts_utc: isoZ(nextResetMs) },
+    missions: [] as Array<{ node: string; type: string }>,
+    weekly_shard_checklist: anchor.weekly_archon_shard_checklist.map((x) => ({ ...x })),
+    schedule: archSched.map((x) => ({ ...x })),
+  };
+
+  // 4. Teshin Honors (8-week cycle)
+  const teshinHonors = computeTeshinHonors(anchor, nowMs);
+
+  // 5. Baro Ki'Teer (bi-weekly 14-day cycle, 48h stay)
+  const baroAnchorMs = parseIsoUtcMs(anchor.baro_anchor_arrival_utc) ?? Date.parse("2026-12-25T14:00:00Z");
+  const k = Math.floor((nowMs - baroAnchorMs) / BARO_CYCLE_MS);
+  let arrivalMs = baroAnchorMs + k * BARO_CYCLE_MS;
+  let departureMs = arrivalMs + BARO_STAY_MS;
+  let baroActive = false;
+  let cycleIdx = k;
+  let baroCountdown = "";
+  if (nowMs >= arrivalMs && nowMs < departureMs) {
+    baroActive = true;
+    cycleIdx = k;
+    baroCountdown = `Leaves in ${formatCountdownMs(departureMs - nowMs)}`;
+  } else {
+    baroActive = false;
+    if (nowMs >= departureMs) {
+      cycleIdx = k + 1;
+      arrivalMs = baroAnchorMs + cycleIdx * BARO_CYCLE_MS;
+      departureMs = arrivalMs + BARO_STAY_MS;
+    } else {
+      cycleIdx = k;
+    }
+    baroCountdown = `Arrives in ${formatCountdownMs(arrivalMs - nowMs)}`;
+  }
+  const relays = anchor.baro_relays.length > 0 ? anchor.baro_relays : DEFAULT_BARO_RELAYS;
+  const baroKiteer = {
+    is_active: baroActive,
+    countdown_text: baroCountdown,
+    next_arrival_utc: isoZ(arrivalMs),
+    next_departure_utc: isoZ(departureMs),
+    relay: relays[posMod(cycleIdx, relays.length)],
+    inventory: [] as Array<{ item: string; ducats: number; credits: number }>,
+    ducat_prep_checklist: [...BARO_DUCAT_PREP_CHECKLIST],
+  };
+
+  const dashboard: Record<string, unknown> = {
+    mode: "offline_deterministic",
+    generated_utc: isoZ(nowMs),
+    week_start_utc: isoZ(weekStartMs),
+    next_weekly_reset_utc: isoZ(nextResetMs),
+    weekly_reset_countdown: formatCountdownMs(nextResetMs - nowMs),
+    normal_circuit: normalCircuit,
+    steel_path_circuit: spCircuit,
+    archon_hunt: archonHunt,
+    teshin_honors: teshinHonors,
+    baro_kiteer: baroKiteer,
+    other_vendors: anchor.weekly_vendors.map((v) => ({ ...v, items: [...v.items] })),
+    duviri_live_mood: null,
+    nightwave_live: null,
+  };
+
+  let livePayload: Record<string, unknown> | null = null;
+  const effectiveOnline = online && isOnlineAllowed() && typeof fetch !== "undefined";
+
+  if (effectiveOnline) {
+    const endpoints = ["steelPath", "duviriCycle", "archonHunt", "voidTrader", "nightwave"] as const;
+    const settled = await Promise.allSettled(
+      endpoints.map((ep) => fetchJsonAbortable(`https://api.warframestat.us/pc/${ep}`, 4000))
+    );
+    const fetched: Record<string, unknown> = {};
+    settled.forEach((s, i) => {
+      if (s.status === "fulfilled" && s.value && typeof s.value === "object") {
+        fetched[endpoints[i]] = s.value;
+      }
+    });
+    if (Object.keys(fetched).length > 0) {
+      livePayload = fetched;
+      dashboard.mode = "live_overlay";
+      dashboard.live_fetched_utc = isoZ(nowMs);
+      safeStorageSet(
+        STORAGE_WEEKLY_LIVE,
+        JSON.stringify({
+          fetched_utc: isoZ(nowMs),
+          live_endpoints: fetched,
+        })
+      );
+    }
+  }
+
+  if (livePayload === null) {
+    const cachedRaw = safeStorageGet(STORAGE_WEEKLY_LIVE);
+    if (cachedRaw) {
+      try {
+        const cached = JSON.parse(cachedRaw) as { fetched_utc?: string; live_endpoints?: Record<string, unknown> };
+        if (cached.live_endpoints && typeof cached.live_endpoints === "object" && Object.keys(cached.live_endpoints).length > 0) {
+          const cachedMs = parseIsoUtcMs(cached.fetched_utc);
+          if (cachedMs === null || Math.abs(nowMs - cachedMs) <= MS_PER_WEEK) {
+            livePayload = cached.live_endpoints;
+            dashboard.mode = "offline_cached_overlay";
+            dashboard.live_fetched_utc = String(cached.fetched_utc || "");
+          }
+        }
+      } catch {
+        livePayload = null;
+      }
+    }
+  }
+
+  if (livePayload) {
+    applyWeeklyLiveOverlay(dashboard, livePayload, nowMs);
+  }
+
+  return dashboard;
+}
+
+export interface SteelEssenceSelectedItemInput {
+  id?: string;
+  name?: string;
+  unit_cost?: number;
+  max_qty?: number;
+  category?: string;
+  checked?: boolean;
+  qty?: number;
+}
+
+export interface SteelEssenceBudgetRequest {
+  current_se?: number;
+  selected_items?: SteelEssenceSelectedItemInput[];
+  include_incursions_per_week?: number;
+}
+
+function calculateSteelEssenceBudgetOffline(pack: MasterBrowserPack, req: SteelEssenceBudgetRequest) {
+  const anchor = resolveWeeklyAnchor(pack);
+  const teshin = computeTeshinHonors(anchor, Date.now());
+  const catalogById = new Map<string, WeeklyTeshinShopItem>();
+  for (const item of teshin.weekly_shop_items) {
+    catalogById.set(item.id, item);
+  }
+
+  const safeCurrentSe = Math.max(0, Math.trunc(Number(req.current_se) || 0));
+  const safeIncursions = Math.max(0, Math.min(35, Math.trunc(Number(req.include_incursions_per_week) || 0)));
+  const weeklyIncursionSe = safeIncursions * 5;
+  const effectiveSePool = safeCurrentSe + weeklyIncursionSe;
+
+  const selectedItems = Array.isArray(req.selected_items) ? req.selected_items : [];
+  const itemized: Array<{
+    id: string;
+    name: string;
+    qty: number;
+    max_qty: number;
+    unit_cost: number;
+    subtotal_se: number;
+    category: string;
+  }> = [];
+  let totalSeCost = 0;
+
+  for (const entry of selectedItems) {
+    if (!entry || typeof entry !== "object") continue;
+    const itemId = String(entry.id || "").trim();
+    const base = catalogById.get(itemId);
+
+    const name = base
+      ? String(entry.name || base.name)
+      : String(entry.name || itemId || "Custom SE Item");
+    const unitCost = base
+      ? Math.trunc(entry.unit_cost !== undefined && entry.unit_cost !== null ? Number(entry.unit_cost) : base.unit_cost)
+      : Math.max(0, Math.trunc(Number(entry.unit_cost) || 0));
+    const maxQty = base ? Math.trunc(base.max_qty) : Math.max(1, Math.trunc(Number(entry.max_qty) || 25));
+    const category = base ? base.category : String(entry.category || "custom");
+
+    let qty = 0;
+    if (entry.checked === false) {
+      qty = 0;
+    } else if (entry.qty === undefined || entry.qty === null) {
+      qty = 1;
+    } else {
+      qty = Math.max(0, Math.min(maxQty, Math.trunc(Number(entry.qty) || 0)));
+    }
+
+    const subtotal = qty * unitCost;
+    totalSeCost += subtotal;
+    itemized.push({
+      id: itemId,
+      name,
+      qty,
+      max_qty: maxQty,
+      unit_cost: unitCost,
+      subtotal_se: subtotal,
+      category,
+    });
+  }
+
+  const remainingSe = Math.max(0, effectiveSePool - totalSeCost);
+  const deficitSe = Math.max(0, totalSeCost - effectiveSePool);
+  const killsBase = deficitSe > 0 ? Math.ceil(deficitSe / 2) : 0;
+  const killsBooster = deficitSe > 0 ? Math.ceil(deficitSe / 4) : 0;
+
+  return {
+    current_se: safeCurrentSe,
+    include_incursions_per_week: safeIncursions,
+    weekly_incursion_se: weeklyIncursionSe,
+    effective_se_pool: effectiveSePool,
+    itemized,
+    total_se_cost: totalSeCost,
+    remaining_se: remainingSe,
+    deficit_se: deficitSe,
+    can_afford: deficitSe === 0,
+    acolyte_kills_needed: {
+      base_2se: killsBase,
+      with_booster_4se: killsBooster,
+    },
+    acolyte_kills_base: killsBase,
+    acolyte_kills_booster: killsBooster,
+    all_weekly_cap_max_cost: teshin.all_weekly_cap_max_cost,
+    featured_item: teshin.featured_item,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Per-Build Platinum Cost Estimator (mirrors wf_helper/intel/market_pricing.py)
+// ---------------------------------------------------------------------------
+
+export interface BuildPriceGearRow {
+  name: string;
+  entity_type: string;
+  r0_plat: number;
+  max_plat: number;
+  tradable: boolean;
+  owned: boolean;
+  slug: string;
+  src: string;
+  acq: string;
+  parts?: string[];
+}
+
+export interface BuildPriceModRow {
+  name: string;
+  slot: "aura_or_stance" | "exilus" | "mod" | string;
+  r0_plat: number;
+  max_plat: number;
+  tradable: boolean;
+  owned: boolean;
+  slug: string;
+  src: string;
+  acq: string;
+}
+
+export interface BuildPriceArcaneRow {
+  name: string;
+  r0_plat: number;
+  max_plat: number;
+  tradable: boolean;
+  owned: boolean;
+  slug: string;
+  src: string;
+  acq: string;
+}
+
+export interface UntradableFarmItem {
+  name: string;
+  kind: "gear" | "mod" | "arcane" | string;
+  acq: string;
+}
+
+export interface BuildPriceBreakdown {
+  build_id: string;
+  entity_name: string;
+  entity_type: string;
+  gear: BuildPriceGearRow;
+  mods: BuildPriceModRow[];
+  arcanes: BuildPriceArcaneRow[];
+  full_build_r0_plat: number;
+  full_build_maxed_plat: number;
+  missing_only_r0_plat: number;
+  missing_only_maxed_plat: number;
+  owned_savings_r0_plat: number;
+  owned_savings_maxed_plat: number;
+  missing_tradable_count: number;
+  untradable_farm_items: UntradableFarmItem[];
+  snapshot_utc: string;
+  price_source: string;
+}
+
+const LOGIN_PRIMED_MODS = new Set(["primed sure footed", "primed fury", "primed shred", "primed vigor"]);
+const FOUNDERS_EXCLUSIVE = new Set(["excalibur prime", "lato prime", "skana prime"]);
+const EXALTED_WEAPON_KEYWORDS = [
+  "exalted",
+  "regulators",
+  "artemis bow",
+  "dex pixia",
+  "balefire charger",
+  "diwata",
+  "iron staff",
+  "desert wind",
+  "garuda",
+  "landslide fists",
+  "shadow claws",
+  "shadow clones",
+  "noctua",
+  "glory",
+  "neutralizer",
+  "venari claws",
+  "valkyr talons",
+  "shattered lash",
+  "whipclaw",
+];
+
+function fallbackUntradableNote(kind: string, name: string): string {
+  const low = name.trim().toLowerCase();
+  if (FOUNDERS_EXCLUSIVE.has(low)) return "Untradable — Founders Exclusive";
+  if (kind === "warframe") {
+    if (low === "excalibur umbra") return "Untradable — The Sacrifice Quest";
+    return "Untradable — Quest / Boss / Clan Dojo / Circuit";
+  }
+  if (kind === "weapon") {
+    if (low.startsWith("kuva ") || low.startsWith("tenet ") || low.startsWith("coda ")) {
+      return "Untradable — Adversary (Kuva Lich / Sister of Parvos / Coda)";
+    }
+    if (EXALTED_WEAPON_KEYWORDS.some((kw) => low.includes(kw))) {
+      return "Untradable — Exalted Weapon (Warframe Ability)";
+    }
+    return "Untradable — Market Blueprint / Clan Dojo / Quest / Syndicate";
+  }
+  if (kind === "mod") {
+    if (LOGIN_PRIMED_MODS.has(low)) return "Untradable — Daily Tribute Login Milestone";
+    if (low.startsWith("umbral ") || low.startsWith("sacrificial ")) {
+      return "Untradable — The Sacrifice Quest (Umbral / Sacrificial)";
+    }
+    if (low.startsWith("amalgam ")) return "Untradable — Thermia Fractures / Ropalolyst (Amalgam)";
+    if (low.startsWith("flawed ")) return "Untradable — Iron Wake / Starter Flawed Mod";
+    return "Untradable — Quest / Mission / Event Drop";
+  }
+  return "Untradable — Event / Syndicate / Mission Reward";
+}
+
+function computeBuildPriceWithPack(
+  build: ShowcaseBuildRecord,
+  pack: MasterBrowserPack | null,
+  indexes: MasterIndexes | null,
+  inventory?: TennoInventory
+): BuildPriceBreakdown {
+  const inv = inventory ?? loadLocalInventory();
+  const ownedItemsLow = new Set((inv.ownedItems || []).map((x) => x.trim().toLowerCase()).filter(Boolean));
+  const ownedModsLow = new Set((inv.ownedMods || []).map((x) => x.trim().toLowerCase()).filter(Boolean));
+  const ownedArcanesLow = new Set((inv.ownedArcanes || []).map((x) => x.trim().toLowerCase()).filter(Boolean));
+
+  const pricesLower = indexes?.pricesLower;
+
+  const lookupPrice = (name: string, fallbackKind: string): CompactPriceEntry => {
+    const trimmed = name.trim();
+    const low = trimmed.toLowerCase();
+    if (pricesLower) {
+      const exact = pricesLower.get(low);
+      if (exact) return exact;
+      if (low.endsWith(" set")) {
+        const stripped = pricesLower.get(low.slice(0, -4));
+        if (stripped) return stripped;
+      }
+    } else if (pack?.prices) {
+      const exact = pack.prices[trimmed];
+      if (exact) return exact;
+    }
+    return {
+      slug: "",
+      r0: 0,
+      max: 0,
+      tradable: false,
+      acq: fallbackUntradableNote(fallbackKind, trimmed),
+      src: "untradable",
+    };
+  };
+
+  const entityName = String(build.entity_name || "").trim();
+  const entityType = String(build.entity_type || "weapon").trim().toLowerCase();
+  const gearKind = entityType === "warframe" ? "warframe" : "weapon";
+
+  const gearPrice: CompactPriceEntry = entityName
+    ? lookupPrice(entityName, gearKind)
+    : { slug: "", r0: 0, max: 0, tradable: false, acq: "Unknown", src: "untradable" };
+  const gearTradable = Boolean(gearPrice.tradable);
+  const gearR0 = gearTradable ? Math.trunc(Number(gearPrice.r0) || 0) : 0;
+  const gearMax = gearTradable ? Math.trunc(Number(gearPrice.max) || gearR0) : 0;
+  const gearOwned = Boolean(entityName && ownedItemsLow.has(entityName.toLowerCase()));
+
+  const gearBreakdown: BuildPriceGearRow = {
+    name: entityName,
+    entity_type: entityType,
+    r0_plat: gearR0,
+    max_plat: gearMax,
+    tradable: gearTradable,
+    owned: gearOwned,
+    slug: String(gearPrice.slug || ""),
+    src: String(gearPrice.src || "untradable"),
+    acq: String(gearPrice.acq || ""),
+    ...(Array.isArray(gearPrice.parts) && gearPrice.parts.length > 0 ? { parts: [...gearPrice.parts] } : {}),
+  };
+
+  const modEntries: Array<["aura_or_stance" | "exilus" | "mod", string]> = [];
+  if (build.aura_or_stance?.name?.trim()) {
+    modEntries.push(["aura_or_stance", build.aura_or_stance.name.trim()]);
+  }
+  if (build.exilus_mod?.name?.trim()) {
+    modEntries.push(["exilus", build.exilus_mod.name.trim()]);
+  }
+  for (const s of build.mod_slots || []) {
+    if (s?.name?.trim()) {
+      modEntries.push(["mod", s.name.trim()]);
+    }
+  }
+
+  const modsBreakdown: BuildPriceModRow[] = modEntries.map(([slotKind, modName]) => {
+    const mp = lookupPrice(modName, "mod");
+    const tradable = Boolean(mp.tradable);
+    const r0 = tradable ? Math.trunc(Number(mp.r0) || 0) : 0;
+    const maxP = tradable ? Math.trunc(Number(mp.max) || r0) : 0;
+    return {
+      name: modName,
+      slot: slotKind,
+      r0_plat: r0,
+      max_plat: maxP,
+      tradable,
+      owned: ownedModsLow.has(modName.toLowerCase()),
+      slug: String(mp.slug || ""),
+      src: String(mp.src || "untradable"),
+      acq: String(mp.acq || ""),
+    };
+  });
+
+  const arcaneNames: string[] = [];
+  for (const a of build.arcanes || []) {
+    const n = typeof a === "string" ? a.trim() : String(a?.name || "").trim();
+    if (n) arcaneNames.push(n);
+  }
+
+  const arcanesBreakdown: BuildPriceArcaneRow[] = arcaneNames.map((arcName) => {
+    const ap = lookupPrice(arcName, "arcane");
+    const tradable = Boolean(ap.tradable);
+    const r0 = tradable ? Math.trunc(Number(ap.r0) || 0) : 0;
+    const maxP = tradable ? Math.trunc(Number(ap.max) || r0) : 0;
+    return {
+      name: arcName,
+      r0_plat: r0,
+      max_plat: maxP,
+      tradable,
+      owned: ownedArcanesLow.has(arcName.toLowerCase()),
+      slug: String(ap.slug || ""),
+      src: String(ap.src || "untradable"),
+      acq: String(ap.acq || ""),
+    };
+  });
+
+  let fullR0 = 0;
+  let fullMax = 0;
+  let missingR0 = 0;
+  let missingMax = 0;
+  let missingTradableCount = 0;
+  const untradableFarmItems: UntradableFarmItem[] = [];
+  const sources = new Set<string>();
+
+  const allRows: Array<[UntradableFarmItem["kind"], { name: string; tradable: boolean; owned: boolean; r0_plat: number; max_plat: number; acq: string; src: string }]> = [
+    ["gear", gearBreakdown],
+    ...modsBreakdown.map((m): ["mod", BuildPriceModRow] => ["mod", m]),
+    ...arcanesBreakdown.map((a): ["arcane", BuildPriceArcaneRow] => ["arcane", a]),
+  ];
+
+  for (const [kind, row] of allRows) {
+    if (!row.name) continue;
+    if (row.tradable) {
+      if (row.src) sources.add(row.src);
+      fullR0 += row.r0_plat;
+      fullMax += row.max_plat;
+      if (!row.owned) {
+        missingR0 += row.r0_plat;
+        missingMax += row.max_plat;
+        missingTradableCount += 1;
+      }
+    } else if (!row.owned) {
+      untradableFarmItems.push({
+        name: row.name,
+        kind,
+        acq: row.acq,
+      });
+    }
+  }
+
+  const priceSource = sources.has("wfm_live")
+    ? "wfm_live"
+    : sources.has("wfm_snapshot")
+      ? "wfm_snapshot"
+      : sources.has("tier_estimate")
+        ? "tier_estimate"
+        : "offline_pack";
+
+  return {
+    build_id: build.build_id || "",
+    entity_name: entityName,
+    entity_type: entityType,
+    gear: gearBreakdown,
+    mods: modsBreakdown,
+    arcanes: arcanesBreakdown,
+    full_build_r0_plat: fullR0,
+    full_build_maxed_plat: fullMax,
+    missing_only_r0_plat: missingR0,
+    missing_only_maxed_plat: missingMax,
+    owned_savings_r0_plat: fullR0 - missingR0,
+    owned_savings_maxed_plat: fullMax - missingMax,
+    missing_tradable_count: missingTradableCount,
+    untradable_farm_items: untradableFarmItems,
+    snapshot_utc: pack?.generated_utc || new Date().toISOString(),
+    price_source: priceSource,
+  };
+}
+
+/**
+ * Synchronously estimate the platinum cost of any build (including unsaved/forked custom builds)
+ * using the cached Master Pack price index and the user's local Tenno Inventory.
+ */
+export function computeBuildPriceOffline(
+  build: ShowcaseBuildRecord,
+  inventory?: TennoInventory
+): BuildPriceBreakdown {
+  const pack = cachedMasterPack;
+  const indexes = pack ? getIndexes(pack) : null;
+  return computeBuildPriceWithPack(build, pack, indexes, inventory);
+}
+
+// ---------------------------------------------------------------------------
+// Overframe / YouTube Community Build Parser & Internal Re-Evaluator
+// (mirrors wf_helper/ingest/community_variations.py)
+// ---------------------------------------------------------------------------
+
+export interface CommunityDiagnosticFinding {
+  severity: "CRITICAL" | "HIGH" | "MEDIUM" | "INFO" | string;
+  code: string;
+  title: string;
+  detail: string;
+  estimated_dps_gain_pct: number;
+}
+
+export interface CommunityComparisonVsApex {
+  apex_build_id: string | null;
+  apex_build_title: string;
+  apex_build_origin: string | null;
+  apex_dps: number;
+  community_dps: number;
+  dps_delta_pct: number;
+  verdict: string;
+  diagnostics: CommunityDiagnosticFinding[];
+}
+
+export interface CommunityEvaluateRequestPayload {
+  entity_name: string;
+  entity_type?: string;
+  raw_text?: string;
+  source_url?: string;
+  source_label?: string;
+  online?: boolean;
+}
+
+export interface CommunityEvaluateResponse extends ShowcaseBuildRecord {
+  build: ShowcaseBuildRecord;
+  matched_mods: string[];
+  unmatched_lines: string[];
+  comparison_vs_apex: CommunityComparisonVsApex;
+  fetch_note: string;
+  fetch_status: string;
+  source_url: string;
+  source_label: string;
+  updated_utc: string;
+  extraction_summary: {
+    matched_mods: string[];
+    aura_or_stance: string | null;
+    exilus_mod: string | null;
+    matched_arcanes: string[];
+    matched_shards_count: number;
+    entity_resolved: boolean;
+  };
+}
+
+const COMMUNITY_POLARITY_ALIASES: Record<string, string> = {
+  "": "",
+  none: "",
+  neutral: "",
+  madurai: "Madurai",
+  v: "Madurai",
+  ap_attack: "Madurai",
+  vazarin: "Vazarin",
+  d: "Vazarin",
+  ap_defense: "Vazarin",
+  naramon: "Naramon",
+  "-": "Naramon",
+  dash: "Naramon",
+  bar: "Naramon",
+  ap_tactic: "Naramon",
+  zenurik: "Zenurik",
+  "=": "Zenurik",
+  ap_power: "Zenurik",
+  unairu: "Unairu",
+  r: "Unairu",
+  ap_ward: "Unairu",
+  umbra: "Umbra",
+  u: "Umbra",
+  ap_umbra: "Umbra",
+  penjaga: "Penjaga",
+  y: "Penjaga",
+  universal: "Universal",
+  omni: "Universal",
+  aura: "Universal",
+  o: "Universal",
+  any: "Universal",
+};
+
+function normalizePolarityOffline(pol: string | null | undefined): string {
+  if (!pol) return "";
+  const key = String(pol).trim().toLowerCase();
+  if (key in COMMUNITY_POLARITY_ALIASES) return COMMUNITY_POLARITY_ALIASES[key];
+  return key.charAt(0).toUpperCase() + key.slice(1);
+}
+
+function isPolarityMatch(modPol: string, slotPol: string): boolean {
+  if (!slotPol) return false;
+  if (slotPol === "Universal" || modPol === "Universal") return true;
+  return Boolean(modPol) && modPol === slotPol;
+}
+
+function effectiveSlotDrain(rawDrain: number, modPol: string, slotPol: string): [number, boolean] {
+  if (rawDrain <= 0) return [0, isPolarityMatch(modPol, slotPol)];
+  if (!slotPol) return [rawDrain, false];
+  if (isPolarityMatch(modPol, slotPol)) return [Math.ceil(rawDrain / 2), true];
+  return [Math.ceil(rawDrain * 1.25), false];
+}
+
+interface CapSlotInput {
+  name: string;
+  polarity: string;
+  slot_polarity?: string | null;
+  max_drain: number;
+  matched?: boolean;
+}
+
+function calculateBuildCapacityOffline(
+  modSlots: CapSlotInput[],
+  auraOrStance: CapSlotInput | null,
+  exilusMod: CapSlotInput | null,
+  innatePolarities: string[],
+  maxRank = 30
+) {
+  const rank = Math.max(30, Math.trunc(maxRank));
+  const baseCapacity = rank * 2;
+
+  let auraBonus = 0;
+  let auraResult: ShowcaseModSlot | null = null;
+  if (auraOrStance && (auraOrStance.name || auraOrStance.max_drain)) {
+    const rawAura = Math.abs(Math.trunc(auraOrStance.max_drain || 0));
+    const auraPol = normalizePolarityOffline(auraOrStance.polarity);
+    const hasExplicitSlot = auraOrStance.slot_polarity !== undefined && auraOrStance.slot_polarity !== null;
+    let slotPol = hasExplicitSlot ? normalizePolarityOffline(auraOrStance.slot_polarity) : "";
+    let auraMatched = true;
+    if (auraOrStance.matched !== undefined) {
+      auraMatched = Boolean(auraOrStance.matched);
+      if (auraMatched && !slotPol) slotPol = auraPol || "Universal";
+    } else if (hasExplicitSlot) {
+      auraMatched = isPolarityMatch(auraPol, slotPol);
+    } else {
+      auraMatched = true;
+      slotPol = auraPol || "Universal";
+    }
+    if (auraMatched) auraBonus = rawAura * 2;
+    else if (slotPol && auraPol && !isPolarityMatch(auraPol, slotPol)) auraBonus = Math.max(0, Math.round(rawAura * 0.8));
+    else auraBonus = rawAura;
+
+    auraResult = {
+      name: auraOrStance.name,
+      polarity: auraPol,
+      slot_polarity: slotPol,
+      drain: rawAura,
+      effective_drain: rawAura,
+      raw_drain: rawAura,
+      matched: auraMatched,
+      bonus_capacity: auraBonus,
+    };
+  }
+
+  const capacityMax = baseCapacity + auraBonus;
+  const remainingInnates = innatePolarities.map(normalizePolarityOffline).filter(Boolean);
+
+  interface WorkingSlot {
+    index: number;
+    name: string;
+    polarity: string;
+    slot_polarity: string | null;
+    raw_drain: number;
+    effective_drain: number;
+    matched: boolean;
+    forma_applied: boolean;
+    is_exilus: boolean;
+  }
+
+  const parsedSlots: WorkingSlot[] = modSlots.map((slot, idx) => {
+    const rawDrain = Math.max(0, Math.trunc(slot.max_drain || 0));
+    const modPol = normalizePolarityOffline(slot.polarity);
+    const slotPol =
+      slot.slot_polarity !== undefined && slot.slot_polarity !== null
+        ? normalizePolarityOffline(slot.slot_polarity)
+        : null;
+    if (slotPol) {
+      const remIdx = remainingInnates.indexOf(slotPol);
+      if (remIdx >= 0) remainingInnates.splice(remIdx, 1);
+    }
+    return {
+      index: idx,
+      name: slot.name,
+      polarity: modPol,
+      slot_polarity: slotPol,
+      raw_drain: rawDrain,
+      effective_drain: rawDrain,
+      matched: false,
+      forma_applied: false,
+      is_exilus: false,
+    };
+  });
+
+  const unassignedByDrain = parsedSlots
+    .filter((s) => s.slot_polarity === null)
+    .sort((a, b) => b.raw_drain - a.raw_drain);
+  for (const slot of unassignedByDrain) {
+    if (slot.polarity) {
+      const idx = remainingInnates.indexOf(slot.polarity);
+      if (idx >= 0) {
+        slot.slot_polarity = slot.polarity;
+        remainingInnates.splice(idx, 1);
+        continue;
+      }
+    }
+    const uniIdx = remainingInnates.indexOf("Universal");
+    if (uniIdx >= 0 && slot.raw_drain > 0) {
+      slot.slot_polarity = "Universal";
+      remainingInnates.splice(uniIdx, 1);
+    }
+  }
+
+  const emptyNormalSlots = Math.max(8, parsedSlots.length) - parsedSlots.length;
+  const overflowInnates = remainingInnates.slice(emptyNormalSlots);
+  if (overflowInnates.length > 0) {
+    const stillUnassigned = parsedSlots
+      .filter((s) => s.slot_polarity === null)
+      .sort((a, b) => a.raw_drain - b.raw_drain);
+    for (let i = 0; i < Math.min(overflowInnates.length, stillUnassigned.length); i++) {
+      stillUnassigned[i].slot_polarity = overflowInnates[i];
+    }
+  }
+  for (const slot of parsedSlots) {
+    if (slot.slot_polarity === null) slot.slot_polarity = "";
+  }
+
+  let exilusEntry: WorkingSlot | null = null;
+  if (exilusMod && (exilusMod.name || exilusMod.max_drain)) {
+    exilusEntry = {
+      index: -1,
+      name: exilusMod.name,
+      polarity: normalizePolarityOffline(exilusMod.polarity),
+      slot_polarity: normalizePolarityOffline(exilusMod.slot_polarity),
+      raw_drain: Math.max(0, Math.trunc(exilusMod.max_drain || 0)),
+      effective_drain: 0,
+      matched: false,
+      forma_applied: false,
+      is_exilus: true,
+    };
+  }
+
+  const allEntries: WorkingSlot[] = [...parsedSlots, ...(exilusEntry ? [exilusEntry] : [])];
+  for (const entry of allEntries) {
+    const [eff, matched] = effectiveSlotDrain(entry.raw_drain, entry.polarity, entry.slot_polarity || "");
+    entry.effective_drain = eff;
+    entry.matched = matched;
+  }
+
+  let totalDrain = allEntries.reduce((sum, e) => sum + e.effective_drain, 0);
+  let formaCount = 0;
+
+  while (totalDrain > capacityMax) {
+    let bestEntry: WorkingSlot | null = null;
+    let bestKey: [number, number, number, number] = [0, 0, 0, 0];
+
+    for (const entry of allEntries) {
+      if (entry.matched || !entry.polarity || entry.raw_drain <= 1) continue;
+      const targetDrain = Math.ceil(entry.raw_drain / 2);
+      const savings = entry.effective_drain - targetDrain;
+      if (savings <= 0) continue;
+      const isNonUmbra = entry.polarity === "Umbra" ? 0 : 1;
+      const isNormal = entry.is_exilus ? 0 : 1;
+      const candKey: [number, number, number, number] = [isNonUmbra, savings, isNormal, entry.raw_drain];
+      if (
+        !bestEntry ||
+        candKey[0] > bestKey[0] ||
+        (candKey[0] === bestKey[0] && candKey[1] > bestKey[1]) ||
+        (candKey[0] === bestKey[0] && candKey[1] === bestKey[1] && candKey[2] > bestKey[2]) ||
+        (candKey[0] === bestKey[0] && candKey[1] === bestKey[1] && candKey[2] === bestKey[2] && candKey[3] > bestKey[3])
+      ) {
+        bestKey = candKey;
+        bestEntry = entry;
+      }
+    }
+
+    if (!bestEntry) break;
+    bestEntry.slot_polarity = bestEntry.polarity;
+    bestEntry.effective_drain = Math.ceil(bestEntry.raw_drain / 2);
+    bestEntry.matched = true;
+    bestEntry.forma_applied = true;
+    formaCount += 1;
+    totalDrain = allEntries.reduce((sum, e) => sum + e.effective_drain, 0);
+  }
+
+  const toShowcaseSlot = (e: WorkingSlot): ShowcaseModSlot => ({
+    name: e.name,
+    polarity: e.polarity,
+    slot_polarity: e.slot_polarity || "",
+    drain: e.effective_drain,
+    effective_drain: e.effective_drain,
+    raw_drain: e.raw_drain,
+    matched: e.matched,
+    forma_applied: e.forma_applied,
+  });
+
+  return {
+    max_rank: rank,
+    base_capacity: baseCapacity,
+    aura_or_stance: auraResult,
+    exilus_mod: exilusEntry ? toShowcaseSlot(exilusEntry) : null,
+    mod_slots: parsedSlots.map(toShowcaseSlot),
+    total_drain: totalDrain,
+    capacity_max: capacityMax,
+    remaining_capacity: capacityMax - totalDrain,
+    forma_count: formaCount,
+    fits_capacity: totalDrain <= capacityMax,
+  };
+}
+
+const COMMUNITY_MOD_ALIASES: Record<string, string> = {
+  psf: "Primed Sure Footed",
+  "galv chamber": "Galvanized Chamber",
+  "galv aptitude": "Galvanized Aptitude",
+  "galv hell": "Galvanized Hell",
+  "galv savvy": "Galvanized Savvy",
+  "galv diffusion": "Galvanized Diffusion",
+  "galv shot": "Galvanized Shot",
+  "galv steel": "Galvanized Steel",
+  "galv reflex": "Galvanized Reflex",
+  "galv elementalist": "Galvanized Elementalist",
+  "p. cryo": "Primed Cryo Rounds",
+  "p. flow": "Primed Flow",
+  "p. continuity": "Primed Continuity",
+  "p. target cracker": "Primed Target Cracker",
+  "p. heated charge": "Primed Heated Charge",
+  "p. ravage": "Primed Ravage",
+  "p. point blank": "Primed Point Blank",
+  "p. reach": "Primed Reach",
+  "p. fever strike": "Primed Fever Strike",
+  "p. pressure point": "Primed Pressure Point",
+  "p. bane": "Primed Bane of Grineer",
+  "p. smite": "Primed Smite Grineer",
+  "p. expel": "Primed Expel Grineer",
+  "hunter muni": "Hunter Munitions",
+  "crit delay": "Critical Delay",
+  "vile accel": "Vile Acceleration",
+};
+
+const COMMUNITY_BASE_DAMAGE_MODS: Record<string, number> = {
+  serration: 1.65,
+  "amalgam serration": 1.55,
+  "heavy caliber": 1.65,
+  "semi-rifle cannonade": 2.4,
+  "semi-shotgun cannonade": 2.4,
+  "semi-pistol cannonade": 3.0,
+  "point blank": 0.9,
+  "primed point blank": 1.65,
+  blaze: 0.6,
+  "hornet strike": 2.2,
+  "pressure point": 1.2,
+  "primed pressure point": 1.65,
+  "sacrificial pressure": 1.1,
+  "spoiled strike": 1.0,
+};
+
+const COMMUNITY_MULTISHOT_MODS: Record<string, number> = {
+  "galvanized chamber": 2.3,
+  "split chamber": 0.9,
+  "split flights": 4.0,
+  "vigilante armaments": 0.6,
+  "galvanized hell": 2.3,
+  "hell's chamber": 1.2,
+  "galvanized diffusion": 2.3,
+  "barrel diffusion": 1.2,
+  "lethal torrent": 0.6,
+};
+
+const COMMUNITY_CRIT_CHANCE_MODS: Record<string, number> = {
+  "critical delay": 2.0,
+  "point strike": 1.5,
+  "galvanized scope": 3.2,
+  "critical deceleration": 2.0,
+  blunderbuss: 0.9,
+  "creeping bullseye": 2.0,
+  "primed pistol gambit": 1.87,
+  "pistol gambit": 1.2,
+  "galvanized crosshairs": 3.2,
+  "sacrificial steel": 2.2,
+  "true steel": 1.2,
+  "galvanized steel": 1.1,
+};
+
+const COMMUNITY_CRIT_DAMAGE_MODS: Record<string, number> = {
+  "vital sense": 1.2,
+  "hammer shot": 0.6,
+  "bladed rounds": 1.2,
+  "primed ravage": 1.1,
+  ravage: 0.6,
+  "shrapnel shot": 0.99,
+  "primed target cracker": 1.1,
+  "target cracker": 0.6,
+  "hollow point": 0.6,
+  "magnetic might": 0.4,
+  "organ shatter": 0.9,
+  "amalgam organ shatter": 0.85,
+  "gladiator might": 0.6,
+  "galvanized steel": 1.2,
+};
+
+const COMMUNITY_FIRE_RATE_MODS: Record<string, number> = {
+  "vile acceleration": 0.9,
+  "speed trigger": 0.6,
+  "primed shred": 0.55,
+  shred: 0.3,
+  "gilded truth": 0.8,
+  "shotgun barrage": 0.9,
+  "frail momentum": 0.9,
+  "lethal torrent": 0.6,
+  "anemic agility": 0.9,
+  gunslinger: 0.72,
+  "berserker fury": 0.7,
+  "primed fury": 0.55,
+  fury: 0.3,
+  quickening: 0.4,
+  "gladiator vice": 0.3,
+};
+
+// Uses canonical `electricity` so `combineElementsLocal` combines Corrosive/Magnetic/Radiation properly.
+const COMMUNITY_ELEMENTAL_MODS: Record<string, [string, number]> = {
+  "malignant force": ["toxin", 0.6],
+  "infected clip": ["toxin", 0.9],
+  "toxic barrage": ["toxin", 0.6],
+  "contagious spread": ["toxin", 0.9],
+  "pistol pestilence": ["toxin", 0.6],
+  "pathogen rounds": ["toxin", 0.9],
+  "virulent scourge": ["toxin", 0.6],
+  "fever strike": ["toxin", 0.9],
+  "primed fever strike": ["toxin", 1.65],
+  "rime rounds": ["cold", 0.6],
+  "cryo rounds": ["cold", 0.9],
+  "primed cryo rounds": ["cold", 1.65],
+  "frigid blast": ["cold", 0.6],
+  "chilling grasp": ["cold", 0.9],
+  "primed chilling grasp": ["cold", 1.65],
+  "chilling reload": ["cold", 0.6],
+  frostbite: ["cold", 0.6],
+  "deep freeze": ["cold", 0.9],
+  "vicious frost": ["cold", 0.6],
+  "north wind": ["cold", 0.9],
+  "thermite rounds": ["heat", 0.6],
+  hellfire: ["heat", 0.9],
+  "scattering inferno": ["heat", 0.6],
+  "incendiary coat": ["heat", 0.9],
+  blaze: ["heat", 0.6],
+  scorch: ["heat", 0.6],
+  "heated charge": ["heat", 0.9],
+  "primed heated charge": ["heat", 1.65],
+  "volcanic edge": ["heat", 0.6],
+  "molten impact": ["heat", 0.9],
+  "high voltage": ["electricity", 0.6],
+  stormbringer: ["electricity", 0.9],
+  "shell shock": ["electricity", 0.6],
+  "charged shell": ["electricity", 0.9],
+  "primed charged shell": ["electricity", 1.65],
+  jolt: ["electricity", 0.6],
+  convulsion: ["electricity", 0.9],
+  "primed convulsion": ["electricity", 1.65],
+  "voltaic strike": ["electricity", 0.6],
+  "shocking touch": ["electricity", 0.9],
+  "magnetic capacity": ["magnetic", 0.6],
+  "magnetic might": ["magnetic", 0.6],
+  "magnetic rush": ["magnetic", 0.6],
+  "focus radon": ["radiation", 0.6],
+  "radiated reload": ["radiation", 0.6],
+  "accelerated isotope": ["radiation", 0.6],
+};
+
+const COMMUNITY_ARCANE_BASE_DAMAGE: Record<string, number> = {
+  "primary merciless": 3.6,
+  "primary deadhead": 3.6,
+  "primary dexterity": 3.6,
+  "secondary merciless": 3.6,
+  "secondary deadhead": 3.6,
+  "secondary dexterity": 3.6,
+  "cascadia flare": 4.8,
+  "longbow sharpshot": 3.0,
+  "primary blight": 1.2,
+  "primary crux": 1.2,
+  "secondary enervate": 1.5,
+};
+
+const COMMUNITY_MELEE_ARCANE_MAP: Record<string, string> = {
+  "melee influence": "melee_influence",
+  "melee duplicate": "melee_duplicate",
+  "melee exposure": "melee_exposure",
+  "melee afflictions": "melee_crescendo",
+  "melee crescendo": "melee_crescendo",
+  "melee animosity": "melee_animosity",
+};
+
+function isWordBoundaryChar(ch: string | undefined): boolean {
+  if (!ch) return true;
+  return !/[a-z0-9]/i.test(ch);
+}
+
+function findWholePhraseMatch(haystackLower: string, needleLower: string): { start: number; end: number } | null {
+  let pos = 0;
+  while (pos <= haystackLower.length - needleLower.length) {
+    const idx = haystackLower.indexOf(needleLower, pos);
+    if (idx < 0) return null;
+    const before = idx > 0 ? haystackLower[idx - 1] : undefined;
+    const after = idx + needleLower.length < haystackLower.length ? haystackLower[idx + needleLower.length] : undefined;
+    if (isWordBoundaryChar(before) && isWordBoundaryChar(after)) {
+      return { start: idx, end: idx + needleLower.length };
+    }
+    pos = idx + 1;
+  }
+  return null;
+}
+
+function extractCatalogNamesLongestFirst<T extends { name: string }>(
+  text: string,
+  catalogRows: T[],
+  options: {
+    aliases?: Record<string, string>;
+    getCompat?: (row: T) => string;
+    preferCompat?: Set<string>;
+    maxMatches?: number;
+  }
+): T[] {
+  const maxMatches = options.maxMatches ?? 16;
+  const matched: T[] = [];
+  const seenLower = new Set<string>();
+  const byLower = new Map<string, T>();
+  for (const r of catalogRows) {
+    const low = r.name.trim().toLowerCase();
+    if (!byLower.has(low)) byLower.set(low, r);
+  }
+
+  let maskedLower = text.toLowerCase();
+
+  // 1. Explicit Overframe shorthand aliases (longest first)
+  if (options.aliases) {
+    const sortedAliases = Object.entries(options.aliases).sort((a, b) => b[0].length - a[0].length);
+    for (const [abbr, fullName] of sortedAliases) {
+      const hit = findWholePhraseMatch(maskedLower, abbr.toLowerCase());
+      if (hit) {
+        const row = byLower.get(fullName.toLowerCase());
+        if (row && !seenLower.has(fullName.toLowerCase())) {
+          matched.push(row);
+          seenLower.add(fullName.toLowerCase());
+          maskedLower =
+            maskedLower.slice(0, hit.start) + " ".repeat(hit.end - hit.start) + maskedLower.slice(hit.end);
+          if (matched.length >= maxMatches) return matched;
+        }
+      }
+    }
+  }
+
+  // 2. Full catalog names (longest first; break ties by preferred compat class)
+  const candidates = catalogRows.filter((r) => r.name.trim().length >= 4);
+  const preferCompat = options.preferCompat;
+  const getCompat = options.getCompat;
+  candidates.sort((a, b) => {
+    const lenDiff = b.name.length - a.name.length;
+    if (lenDiff !== 0) return lenDiff;
+    if (preferCompat && getCompat) {
+      const pa = preferCompat.has(getCompat(a).toLowerCase()) ? 0 : 1;
+      const pb = preferCompat.has(getCompat(b).toLowerCase()) ? 0 : 1;
+      if (pa !== pb) return pa - pb;
+    }
+    return a.name.localeCompare(b.name);
+  });
+
+  for (const row of candidates) {
+    const clower = row.name.trim().toLowerCase();
+    if (seenLower.has(clower)) continue;
+    const hit = findWholePhraseMatch(maskedLower, clower);
+    if (hit) {
+      matched.push(row);
+      seenLower.add(clower);
+      // Mask matched span so shorter substrings (e.g. "Continuity" in "Primed Continuity") never double-match
+      maskedLower =
+        maskedLower.slice(0, hit.start) + " ".repeat(hit.end - hit.start) + maskedLower.slice(hit.end);
+      if (matched.length >= maxMatches) break;
+    }
+  }
+
+  return matched;
+}
+
+function extractShardsFromCommunityText(text: string, entityType: string): ShardSlotInput[] {
+  const lower = text.toLowerCase();
+  const slots: ShardSlotInput[] = [];
+  const pat = /\b(?:(\d)\s*x?\s*)?(tauforged\s+|tau\s+)?\b(crimson|red|amber|yellow|azure|blue|emerald|green|topaz|orange|violet|purple)\b([^\n,;|]{0,35})/gi;
+  const colorAlias: Record<string, string> = {
+    crimson: "Crimson",
+    red: "Crimson",
+    amber: "Amber",
+    yellow: "Amber",
+    azure: "Azure",
+    blue: "Azure",
+    emerald: "Emerald",
+    green: "Emerald",
+    topaz: "Topaz",
+    orange: "Topaz",
+    violet: "Violet",
+    purple: "Violet",
+  };
+  const defaults: Record<string, string> = {
+    crimson: "ability_strength",
+    amber: "cast_speed",
+    azure: "energy_max",
+    emerald: "corrosive_stacks",
+    topaz: "secondary_cc_heat",
+    violet: "melee_cd_energy",
+  };
+
+  let m: RegExpExecArray | null;
+  while ((m = pat.exec(lower)) !== null) {
+    const rawCount = m[1] ? Number.parseInt(m[1], 10) : 1;
+    const count = Math.max(1, Math.min(5 - slots.length, rawCount));
+    const ctx = (m[4] || "").toLowerCase();
+    const tier = m[2] || ctx.includes("tau") ? "Tauforged" : "Regular";
+    const color = colorAlias[m[3].toLowerCase()] || "Crimson";
+    let effect = defaults[color.toLowerCase()] || "ability_strength";
+
+    if (color === "Crimson") {
+      if (ctx.includes("duration")) effect = "ability_duration";
+      else if (ctx.includes("secondary")) effect = "secondary_cc";
+      else if (ctx.includes("primary") || ctx.includes("status")) effect = "primary_sc";
+      else if (ctx.includes("melee")) effect = "melee_cd";
+      else effect = "ability_strength";
+    } else if (color === "Amber") {
+      if (ctx.includes("parkour")) effect = "parkour_velocity";
+      else if (ctx.includes("energy")) effect = "energy_orb_eff";
+      else effect = "cast_speed";
+    } else if (color === "Azure") {
+      if (ctx.includes("armor")) effect = "armor";
+      else if (ctx.includes("shield")) effect = "shields";
+      else effect = "energy_max";
+    } else if (color === "Emerald") {
+      if (ctx.includes("toxin")) effect = "toxin_status_dmg";
+      else effect = "corrosive_stacks";
+    } else if (color === "Violet") {
+      effect = "melee_cd_energy";
+    }
+
+    for (let i = 0; i < count; i++) {
+      if (slots.length < 5) slots.push({ color, effect_key: effect, tier });
+    }
+    if (slots.length >= 5) break;
+  }
+
+  if (slots.length === 0) {
+    if (entityType === "melee") {
+      return [
+        { color: "Violet", effect_key: "melee_cd_energy", tier: "Tauforged" },
+        { color: "Violet", effect_key: "melee_cd_energy", tier: "Tauforged" },
+      ];
+    }
+    return [
+      { color: "Crimson", effect_key: "ability_strength", tier: "Tauforged" },
+      { color: "Crimson", effect_key: "ability_strength", tier: "Tauforged" },
+    ];
+  }
+  return slots;
+}
+
+function stripHtmlSimple(rawHtml: string): string {
+  return rawHtml
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function collectUnmatchedLines(
+  rawText: string,
+  matchedNames: string[],
+  entityName: string
+): string[] {
+  if (!rawText.trim()) return [];
+  const matchedLow = matchedNames.map((n) => n.toLowerCase());
+  const aliasLow = Object.keys(COMMUNITY_MOD_ALIASES);
+  const shardRe = /\b(crimson|red|amber|yellow|azure|blue|emerald|green|topaz|orange|violet|purple|shard|shards)\b/i;
+  const headerRe = /^(mods?|arcanes?|aura|stance|exilus|helminth|incarnon|evos?|evolutions?|shards?|archon shards?|notes?|guide|overframe|youtube|build|title)\s*:?\s*$/i;
+  const entityLow = entityName.trim().toLowerCase();
+
+  const segments = rawText
+    .split(/[\r\n,;|]+/)
+    .map((s) => s.replace(/^[-*•\d.)\s]+/, "").trim())
+    .filter((s) => s.length >= 2);
+
+  const unmatched: string[] = [];
+  const seen = new Set<string>();
+  for (const seg of segments) {
+    const cleaned = seg.replace(/^(mods?|arcanes?|aura|stance|exilus|shards?|archon shards?)\s*:\s*/i, "").trim();
+    if (!cleaned || cleaned.length < 2) continue;
+    if (headerRe.test(cleaned)) continue;
+    if (/^https?:\/\//i.test(cleaned)) continue;
+    const low = cleaned.toLowerCase();
+    if (entityLow && low.includes(entityLow)) continue;
+    if (shardRe.test(low)) continue;
+    if (matchedLow.some((m) => low.includes(m))) continue;
+    if (aliasLow.some((a) => findWholePhraseMatch(low, a) !== null)) continue;
+    if (!seen.has(low)) {
+      seen.add(low);
+      unmatched.push(cleaned);
+    }
+  }
+  return unmatched.slice(0, 20);
+}
+
+function findBestApexReference(
+  pack: MasterBrowserPack,
+  entityName: string,
+  entityType: string
+): { build_id: string; title: string; build_origin: string; sustained_dps: number } | null {
+  const lowName = entityName.trim().toLowerCase();
+  const lowType = entityType.trim().toLowerCase();
+
+  let candidates = pack.builds.filter(
+    (b) =>
+      b.en.trim().toLowerCase() === lowName &&
+      b.et.trim().toLowerCase() === lowType &&
+      (b.origin === "curated_meta" || b.origin === "math_baseline" || !b.origin)
+  );
+  if (candidates.length === 0 && lowName) {
+    candidates = pack.builds.filter(
+      (b) =>
+        b.en.trim().toLowerCase().includes(lowName) &&
+        (b.origin === "curated_meta" || b.origin === "math_baseline" || !b.origin)
+    );
+  }
+  if (candidates.length === 0) return null;
+
+  let best: { build_id: string; title: string; build_origin: string; sustained_dps: number } | null = null;
+  let bestPrio = -99;
+  let bestDps = -1;
+
+  for (const b of candidates) {
+    const dps = Number(b.metrics?.sustained_dps ?? 0) || 0;
+    const prio = b.origin === "curated_meta" ? 1 : 0;
+    if (prio > bestPrio || (prio === bestPrio && dps > bestDps)) {
+      bestPrio = prio;
+      bestDps = dps;
+      best = {
+        build_id: b.id,
+        title: b.title,
+        build_origin: b.origin || "math_baseline",
+        sustained_dps: dps,
+      };
+    }
+  }
+  return best;
+}
+
+async function evaluateCommunityBuildOffline(
+  pack: MasterBrowserPack,
+  indexes: MasterIndexes,
+  req: CommunityEvaluateRequestPayload
+): Promise<CommunityEvaluateResponse> {
+  const nowIso = new Date().toISOString();
+  const rawEntityName = String(req.entity_name || "").trim();
+  const rawType = String(req.entity_type || "primary").trim().toLowerCase();
+  const normType = ["warframe", "primary", "secondary", "melee"].includes(rawType) ? rawType : "primary";
+  const rawText = String(req.raw_text || "");
+  const sourceUrl = String(req.source_url || "").trim();
+  const sourceLabel = String(req.source_label || "Community Import").trim() || "Community Import";
+  const wantOnline = Boolean(req.online);
+
+  let fetchStatus = "offline_paste";
+  let fetchNote = "";
+  let combinedText = rawText;
+
+  if (sourceUrl && wantOnline && isOnlineAllowed() && typeof fetch !== "undefined") {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4000);
+    try {
+      const res = await fetch(sourceUrl, { signal: controller.signal });
+      if (res.ok) {
+        const htmlText = await res.text();
+        if (htmlText) {
+          combinedText = `${rawText}\n${stripHtmlSimple(htmlText)}`.trim();
+          fetchStatus = "fetched";
+          fetchNote = `Fetched page text from ${sourceUrl} and merged with pasted build.`;
+        }
+      } else if (res.status === 403 || res.status === 429 || res.status === 503) {
+        fetchStatus = "cloudflare_fallback";
+        fetchNote = `Remote site returned HTTP ${res.status} (Cloudflare/bot protection). Fell back cleanly to parsing your pasted build text.`;
+      } else {
+        fetchStatus = "fetch_error";
+        fetchNote = `Remote URL returned HTTP ${res.status}; parsed pasted text instead.`;
+      }
+    } catch {
+      fetchStatus = "cloudflare_fallback";
+      fetchNote = "Browser CORS/bot protection blocked direct URL fetch — parsed your pasted build text locally instead.";
+    } finally {
+      clearTimeout(timer);
+    }
+  } else if (sourceUrl) {
+    fetchStatus = "offline_paste";
+    fetchNote = "Offline mode active — skipped URL fetch and parsed pasted text locally.";
+  }
+
+  // Resolve entity in master pack
+  const lowQuery = rawEntityName.toLowerCase();
+  let wfEntity: CompactMasterWarframe | undefined;
+  let wepEntity: CompactMasterWeapon | undefined;
+
+  if (normType === "warframe") {
+    wfEntity =
+      indexes.warframesByLower.get(lowQuery) ??
+      pack.warframes.find((w) => w.name.toLowerCase().includes(lowQuery));
+  } else {
+    wepEntity =
+      indexes.weaponsByLower.get(lowQuery) ??
+      pack.weapons.find((w) => w.name.toLowerCase().includes(lowQuery) && w.slot.toLowerCase() === normType) ??
+      pack.weapons.find((w) => w.name.toLowerCase().includes(lowQuery));
+  }
+
+  const resolvedName = wfEntity?.name || wepEntity?.name || rawEntityName || "Custom Build";
+  const entityResolved = Boolean(wfEntity || wepEntity);
+
+  // Extract mods & arcanes (longest-match first with span masking)
+  const compatPrefMap: Record<string, Set<string>> = {
+    warframe: new Set(["warframe", "aura"]),
+    primary: new Set(["rifle", "shotgun", "bow", "sniper", "primary"]),
+    secondary: new Set(["pistol", "secondary"]),
+    melee: new Set(["melee", "stance"]),
+  };
+  const matchedModRows = extractCatalogNamesLongestFirst(combinedText, pack.mods_lookup || [], {
+    aliases: COMMUNITY_MOD_ALIASES,
+    getCompat: (m) => m.compat || "",
+    preferCompat: compatPrefMap[normType],
+    maxMatches: 14,
+  });
+
+  const arcaneSlotPrefMap: Record<string, Set<string>> = {
+    warframe: new Set(["warframe"]),
+    primary: new Set(["primary"]),
+    secondary: new Set(["secondary"]),
+    melee: new Set(["melee"]),
+  };
+  const slotPrefArc = arcaneSlotPrefMap[normType] || new Set<string>();
+  const matchedArcaneRows = extractCatalogNamesLongestFirst(combinedText, pack.arcanes_lookup || [], {
+    getCompat: (a) => a.slot || "",
+    preferCompat: slotPrefArc,
+    maxMatches: 4,
+  });
+
+  const maxArcanes = normType === "warframe" ? 2 : 1;
+  const filteredArcanes = matchedArcaneRows.filter((a) => slotPrefArc.has((a.slot || "").toLowerCase()));
+  const chosenArcanes = (filteredArcanes.length > 0 ? filteredArcanes : matchedArcaneRows).slice(0, maxArcanes);
+  const arcaneNames = chosenArcanes.map((a) => a.name);
+
+  let auraRow: CompactMasterMod | null = null;
+  let exilusRow: CompactMasterMod | null = null;
+  const mainModRows: CompactMasterMod[] = [];
+
+  for (const mr of matchedModRows) {
+    if ((mr.aura || mr.stance) && auraRow === null) {
+      auraRow = mr;
+    } else if (mr.exilus && exilusRow === null) {
+      exilusRow = mr;
+    } else if (mainModRows.length < 8) {
+      mainModRows.push(mr);
+    }
+  }
+
+  const mainModNames = mainModRows.map((m) => m.name);
+  const allMatchedNames: string[] = [
+    ...(auraRow ? [auraRow.name] : []),
+    ...(exilusRow ? [exilusRow.name] : []),
+    ...mainModNames,
+    ...arcaneNames,
+  ];
+  const allModNamesLower = new Set(
+    [...mainModNames, ...(auraRow ? [auraRow.name] : []), ...(exilusRow ? [exilusRow.name] : [])].map((n) =>
+      n.toLowerCase()
+    )
+  );
+  const unmatchedLines = collectUnmatchedLines(rawText, allMatchedNames, resolvedName);
+  const shards = extractShardsFromCommunityText(combinedText, normType);
+
+  // Solve capacity & minimal Forma
+  const slotInputs: CapSlotInput[] = mainModRows.map((m) => ({
+    name: m.name,
+    polarity: m.pol || "",
+    max_drain: Number(m.drain || 9),
+  }));
+  const auraInput: CapSlotInput | null = auraRow
+    ? {
+        name: auraRow.name,
+        polarity: auraRow.pol || "Naramon",
+        slot_polarity: auraRow.pol || "Naramon",
+        max_drain: Number(auraRow.drain || 7),
+        matched: true,
+      }
+    : null;
+  const exInput: CapSlotInput | null = exilusRow
+    ? {
+        name: exilusRow.name,
+        polarity: exilusRow.pol || "Naramon",
+        slot_polarity: wfEntity ? normalizePolarityOffline(wfEntity.exilus_pol) : "",
+        max_drain: Number(exilusRow.drain || 9),
+      }
+    : null;
+  const innatePols = wfEntity ? (wfEntity.pols || []).map(normalizePolarityOffline).filter(Boolean) : [];
+  const maxRank = wepEntity?.is_adv ? 40 : 30;
+  const cap = calculateBuildCapacityOffline(slotInputs, auraInput, exInput, innatePols, maxRank);
+
+  // Evaluate 7 factions x 8 missions + run trap diagnostics
+  const diagnostics: CommunityDiagnosticFinding[] = [];
+  let computedMetrics: Record<string, unknown> = {};
+  let ev: ReturnType<typeof evaluateConfigProfile>;
+
+  if (normType === "warframe") {
+    const health = wfEntity?.hp || 300;
+    const shields = wfEntity?.sh || 300;
+    const armor = wfEntity?.ar || 150;
+    const energy = wfEntity?.en || 150;
+
+    let strPct = 100;
+    let durPct = 100;
+    let effPct = 100;
+    let rngPct = 100;
+    if (allModNamesLower.has("blind rage")) {
+      strPct += 99;
+      effPct -= 55;
+    }
+    if (allModNamesLower.has("transient fortitude")) {
+      strPct += 55;
+      durPct -= 27.5;
+    }
+    if (allModNamesLower.has("umbral intensify")) strPct += 44;
+    else if (allModNamesLower.has("precision intensify")) strPct += 90;
+    else if (allModNamesLower.has("intensify") || allModNamesLower.has("archon intensify")) strPct += 30;
+    if (allModNamesLower.has("augur secrets")) strPct += 24;
+    if (allModNamesLower.has("power drift")) strPct += 15;
+    if (allModNamesLower.has("overextended")) {
+      rngPct += 90;
+      strPct = Math.max(40, strPct - 60);
+    }
+    if (allModNamesLower.has("stretch") || allModNamesLower.has("archon stretch")) rngPct += 45;
+    if (allModNamesLower.has("augur reach")) rngPct += 30;
+    if (allModNamesLower.has("primed continuity") || allModNamesLower.has("archon continuity")) durPct += 55;
+    else if (allModNamesLower.has("continuity")) durPct += 30;
+    if (allModNamesLower.has("narrow minded")) {
+      durPct += 99;
+      rngPct = Math.max(34, rngPct - 66);
+    }
+    if (allModNamesLower.has("streamline")) effPct += 30;
+    if (allModNamesLower.has("fleeting expertise")) {
+      effPct += 60;
+      durPct = Math.max(40, durPct - 60);
+    }
+    effPct = Math.max(45, Math.min(175, effPct));
+
+    const hasPrimedFlow = allModNamesLower.has("primed flow");
+    const wfSim: Record<string, unknown> = {
+      warframe_name: resolvedName,
+      health_r30: health,
+      shield_r30: shields,
+      armor,
+      energy_max: Math.max(hasPrimedFlow ? 500 : energy, energy * (hasPrimedFlow ? 2.85 : 1.0)),
+      ability_strength_pct: strPct,
+      ability_duration_pct: durPct,
+      ability_efficiency_pct: effPct,
+      ability_range_pct: rngPct,
+      corrosive_projection: allModNamesLower.has("corrosive projection"),
+      molt_augmented_stacks: arcaneNames.some((a) => a.toLowerCase().includes("molt augmented")) ? 250 : 0,
+      rolling_guard: allModNamesLower.has("rolling guard"),
+      catalyzing_shields: allModNamesLower.has("catalyzing shields"),
+      brief_respite: allModNamesLower.has("brief respite"),
+    };
+    const refWeapon: Record<string, unknown> = {
+      weapon_name: "Reference SP Rifle",
+      slot: "Primary",
+      base_damage_breakdown: { impact: 18, puncture: 27, slash: 55 },
+      base_crit_chance: 0.3,
+      base_crit_damage: 2.4,
+      base_status_chance: 0.28,
+      base_fire_rate: 8.0,
+      base_multishot: 1.0,
+      magazine_size: 45,
+      reload_time: 1.6,
+      arcane_base_damage: 3.6,
+      mod_multishot: 2.3,
+      mod_crit_chance: 2.0,
+      mod_crit_damage: 1.2,
+      mod_status_chance: 1.2,
+      mod_fire_rate: 0.6,
+      elemental_mods: [
+        ["cold", 0.6],
+        ["toxin", 0.6],
+        ["heat", 0.9],
+      ],
+      hunter_munitions: true,
+    };
+    ev = evaluateConfigProfile(refWeapon, wfSim, shards);
+
+    const lowerArcs = new Set(arcaneNames.map((a) => a.toLowerCase()));
+    const hasEnergyEcon =
+      ["equilibrium", "primed flow", "flow", "archon flow", "archon stretch", "energy nexus"].some((m) =>
+        allModNamesLower.has(m)
+      ) || ["arcane energize", "arcane steadfast"].some((a) => lowerArcs.has(a));
+    if (effPct <= 65 && !hasEnergyEcon) {
+      diagnostics.push({
+        severity: "HIGH",
+        code: "LOW_EFFICIENCY_NO_ECONOMY",
+        title: "Negative Efficiency Without Energy Economy",
+        detail: `Efficiency is ${Math.round(effPct)}% (Blind Rage) with no Equilibrium, Primed Flow, or Arcane Energize detected. Add Equilibrium + Synth Deconstruct companion or Arcane Energize.`,
+        estimated_dps_gain_pct: 20.0,
+      });
+    }
+    const hasSurv =
+      Boolean(wfSim.rolling_guard || wfSim.catalyzing_shields || wfSim.brief_respite) ||
+      ["adaptation", "umbral vitality", "archon vitality", "vitality", "primed redirection", "quick thinking"].some((m) =>
+        allModNamesLower.has(m)
+      ) ||
+      ["arcane aegis", "arcane barrier", "arcane guardian"].some((a) => lowerArcs.has(a));
+    if (!hasSurv) {
+      diagnostics.push({
+        severity: "HIGH",
+        code: "MISSING_SURVIVABILITY_LAYER",
+        title: "No Steel Path Survivability Layer Detected",
+        detail:
+          "No Rolling Guard, Catalyzing Shields, Brief Respite, Adaptation, or Arcane Aegis detected. Steel Path / EDA enemies will one-shot unmitigated shields/health.",
+        estimated_dps_gain_pct: 0.0,
+      });
+    }
+    if (mainModNames.length < 6) {
+      diagnostics.push({
+        severity: "INFO",
+        code: "PARTIAL_MOD_LIST",
+        title: `Only ${mainModNames.length} Warframe Mods Parsed`,
+        detail: "Paste all 8 Warframe mods + Aura + Arcanes for an exact breakpoint & EHP check.",
+        estimated_dps_gain_pct: 0.0,
+      });
+    }
+
+    const survVerdict =
+      wfSim.catalyzing_shields || wfSim.brief_respite || wfSim.rolling_guard
+        ? "Shield-Gate / I-Frame Ready (Level Cap)"
+        : ev.health_ehp >= 15000
+          ? "Health-Tank Viable (Steel Path)"
+          : "Fragile — Add Shield-Gate or Adaptation";
+
+    computedMetrics = {
+      effective_strength_pct: ev.effective_strength_pct,
+      cast_speed_multiplier: ev.cast_speed_multiplier,
+      effective_energy_max: ev.effective_energy_max,
+      effective_energy_per_sec: ev.effective_energy_per_sec,
+      health_ehp: ev.health_ehp,
+      survivability_verdict: survVerdict,
+      sustained_dps: ev.mean_sustained_dps,
+      burst_dps: ev.mean_burst_dps,
+      aoe_dps: ev.mean_aoe_dps,
+      remaining_capacity: cap.remaining_capacity,
+      fits_capacity: cap.fits_capacity,
+    };
+  } else if (normType === "melee") {
+    const weaponClass = wepEntity?.wclass || "Sword";
+    const baseCc = wepEntity?.cc || 0.25;
+    const baseCd = wepEntity?.cd || 2.2;
+    const baseSc = wepEntity?.sc || 0.25;
+    const baseAs = Math.max(0.5, wepEntity?.fr || 1.0);
+    const totalDmg = Math.max(60, wepEntity?.dmg_total || 240);
+    const baseBreakdown = {
+      impact: roundTo(totalDmg * 0.2, 1),
+      puncture: roundTo(totalDmg * 0.2, 1),
+      slash: roundTo(totalDmg * 0.6, 1),
+    };
+
+    let modBase = 0;
+    let modCc = 0;
+    let modCd = 0;
+    let modAs = 0;
+    const elements: Array<[string, number]> = [];
+    for (const m of allModNamesLower) {
+      modBase += COMMUNITY_BASE_DAMAGE_MODS[m] || 0;
+      modCc += COMMUNITY_CRIT_CHANCE_MODS[m] || 0;
+      modCd += COMMUNITY_CRIT_DAMAGE_MODS[m] || 0;
+      modAs += COMMUNITY_FIRE_RATE_MODS[m] || 0;
+      if (COMMUNITY_ELEMENTAL_MODS[m]) elements.push(COMMUNITY_ELEMENTAL_MODS[m]);
+    }
+    const modFaction = Array.from(allModNamesLower).some((m) => m.includes("primed smite"))
+      ? 0.55
+      : Array.from(allModNamesLower).some((m) => m.includes("smite "))
+        ? 0.3
+        : 0;
+
+    let mArcane = "none";
+    for (const a of arcaneNames) {
+      const hit = COMMUNITY_MELEE_ARCANE_MAP[a.toLowerCase()];
+      if (hit) {
+        mArcane = hit;
+        break;
+      }
+    }
+    let attackMode = "light_combo";
+    if (allModNamesLower.has("volatile quick return") || weaponClass.toLowerCase() === "glaive") {
+      attackMode = "heavy_attack";
+    } else if (allModNamesLower.has("seismic wave")) {
+      attackMode = "heavy_slam";
+    } else if (allModNamesLower.has("killing blow") && !allModNamesLower.has("blood rush")) {
+      attackMode = "heavy_attack";
+    } else if (allModNamesLower.has("dreamer's wrath") || allModNamesLower.has("discipline's merit")) {
+      attackMode = "tennokai_hybrid";
+    }
+
+    const forcedHeavySlash = ["glaive", "scythe", "nikana", "two-handed nikana"].includes(weaponClass.toLowerCase());
+    const mSim: Record<string, unknown> = {
+      weapon_name: resolvedName,
+      slot: "Melee",
+      base_damage_breakdown: baseBreakdown,
+      base_crit_chance: baseCc,
+      base_crit_damage: baseCd,
+      base_status_chance: baseSc,
+      base_attack_speed: baseAs,
+      combo_multiplier: allModNamesLower.has("blood rush") ? 12 : allModNamesLower.has("galvanized reflex") ? 5 : 2,
+      blood_rush: allModNamesLower.has("blood rush"),
+      weeping_wounds: allModNamesLower.has("weeping wounds"),
+      condition_overload_statuses: allModNamesLower.has("condition overload") ? 4 : 0,
+      mod_base_damage: modBase,
+      mod_crit_chance: modCc,
+      mod_crit_damage: modCd,
+      mod_attack_speed: modAs,
+      killing_blow: allModNamesLower.has("killing blow"),
+      seismic_wave: allModNamesLower.has("seismic wave"),
+      forced_heavy_slash: forcedHeavySlash,
+      dreamers_wrath: allModNamesLower.has("dreamer's wrath"),
+      mod_faction: modFaction,
+      bane_faction: modFaction > 0 ? "Grineer" : "",
+      elemental_mods: elements,
+      melee_arcane: mArcane,
+      attack_mode: attackMode,
+      nearby_enemies: 6,
+    };
+    const refWf: Record<string, unknown> = {
+      warframe_name: "Endgame LR5 Platform",
+      ability_strength_pct: 200,
+      ability_duration_pct: 155,
+      ability_efficiency_pct: 100,
+      ability_range_pct: 145,
+      corrosive_projection: true,
+      molt_augmented_stacks: 250,
+      health_r30: 370,
+      shield_r30: 370,
+      armor: 250,
+      energy_max: 525,
+      rolling_guard: true,
+    };
+    ev = evaluateConfigProfile(mSim, refWf, shards);
+
+    if (allModNamesLower.has("condition overload") && modBase >= 1.2) {
+      diagnostics.push({
+        severity: "HIGH",
+        code: "BASE_DAMAGE_DILUTION",
+        title: "Condition Overload + Pressure Point Dilution",
+        detail:
+          "Condition Overload (+80% per status) is additive with (Primed) Pressure Point. Drop Pressure Point for Attack Speed, Range, Elementalist, or Primed Smite.",
+        estimated_dps_gain_pct: 25.0,
+      });
+    }
+    if (mArcane === "melee_influence" && !elements.some(([e]) => e === "electricity" || e === "electric")) {
+      diagnostics.push({
+        severity: "CRITICAL",
+        code: "INFLUENCE_MISSING_ELECTRIC",
+        title: "Melee Influence Without Electric Element",
+        detail:
+          "Melee Influence only triggers on Electricity status procs. Slot Shocking Touch or Voltaic Strike (or ensure innate/Volt Shock Trooper Electric).",
+        estimated_dps_gain_pct: 85.0,
+      });
+    }
+    if (elements.length === 0 && !forcedHeavySlash) {
+      diagnostics.push({
+        severity: "MEDIUM",
+        code: "MISSING_ELEMENTAL_COMBO",
+        title: "No Elemental Mods Detected",
+        detail: "Add Electric (for Influence), Viral, or Corrosive to multiply Steel Path damage.",
+        estimated_dps_gain_pct: 40.0,
+      });
+    }
+    if (mainModNames.length < 6) {
+      diagnostics.push({
+        severity: "INFO",
+        code: "PARTIAL_MOD_LIST",
+        title: `Only ${mainModNames.length} Melee Mods Parsed`,
+        detail: "Paste all 8 melee mods + Arcane for a full capacity and DPS audit.",
+        estimated_dps_gain_pct: 0.0,
+      });
+    }
+    if (arcaneNames.length === 0) {
+      diagnostics.push({
+        severity: "INFO",
+        code: "NO_ARCANE_DETECTED",
+        title: "No Melee Arcane Detected",
+        detail: "Consider Melee Influence, Melee Duplicate, Melee Exposure, or Melee Afflictions.",
+        estimated_dps_gain_pct: 35.0,
+      });
+    }
+
+    computedMetrics = {
+      weapon_class: weaponClass,
+      attack_mode: attackMode,
+      melee_arcane: arcaneNames[0] || "None",
+      sustained_dps: ev.mean_sustained_dps,
+      burst_dps: ev.mean_burst_dps,
+      aoe_dps: ev.mean_aoe_dps,
+      mean_ttk_sec: ev.mean_ttk_sec,
+      remaining_capacity: cap.remaining_capacity,
+      fits_capacity: cap.fits_capacity,
+    };
+  } else {
+    // Primary or Secondary gun
+    const slot = normType === "secondary" ? "Secondary" : "Primary";
+    const weaponClass = wepEntity?.wclass || (slot === "Secondary" ? "Pistol" : "Rifle");
+    const shotType = wepEntity?.shot || "Hit-Scan";
+    const guncoMode = (wepEntity?.gunco || "additive").toLowerCase();
+    const isIncarnon = Boolean(wepEntity?.is_inc);
+
+    const baseCc = wepEntity?.cc || 0.24;
+    const baseCd = wepEntity?.cd || 2.2;
+    const baseSc = wepEntity?.sc || 0.24;
+    const baseFr = Math.max(0.3, wepEntity?.fr || 6.0);
+    const baseMs = Math.max(1.0, wepEntity?.ms || 1.0);
+    const magSize = Math.max(1, Math.trunc(wepEntity?.mag || 30));
+    const reloadT = Math.max(0.3, wepEntity?.rel || 1.8);
+    const totalDmg = Math.max(10, wepEntity?.dmg_total || 120);
+    const baseBreakdown = {
+      impact: roundTo(totalDmg * 0.25, 1),
+      puncture: roundTo(totalDmg * 0.35, 1),
+      slash: roundTo(totalDmg * 0.4, 1),
+    };
+
+    let modBase = 0;
+    let modMs = 0;
+    let modCc = 0;
+    let modCd = 0;
+    let modFr = 0;
+    const elements: Array<[string, number]> = [];
+    for (const m of allModNamesLower) {
+      modBase += COMMUNITY_BASE_DAMAGE_MODS[m] || 0;
+      modMs += COMMUNITY_MULTISHOT_MODS[m] || 0;
+      modCc += COMMUNITY_CRIT_CHANCE_MODS[m] || 0;
+      modCd += COMMUNITY_CRIT_DAMAGE_MODS[m] || 0;
+      modFr += COMMUNITY_FIRE_RATE_MODS[m] || 0;
+      if (COMMUNITY_ELEMENTAL_MODS[m]) elements.push(COMMUNITY_ELEMENTAL_MODS[m]);
+    }
+    const guncoActive =
+      allModNamesLower.has("galvanized aptitude") ||
+      allModNamesLower.has("galvanized savvy") ||
+      allModNamesLower.has("galvanized shot");
+    const hmActive =
+      allModNamesLower.has("hunter munitions") ||
+      allModNamesLower.has("internal bleeding") ||
+      allModNamesLower.has("hemorrhage");
+    const modListArr = Array.from(allModNamesLower);
+    const modFaction = modListArr.some(
+      (m) => m.includes("primed bane") || m.includes("primed cleanse") || m.includes("primed expel")
+    )
+      ? 0.55
+      : modListArr.some((m) => m.includes("bane of ") || m.includes("cleanse ") || m.includes("expel "))
+        ? 0.3
+        : 0;
+
+    let arcaneBase = 0;
+    for (const a of arcaneNames) {
+      const aLow = a.toLowerCase();
+      arcaneBase += COMMUNITY_ARCANE_BASE_DAMAGE[aLow] || 0;
+      if (aLow.includes("primary frostbite")) {
+        modCd += 1.2;
+        modMs += 0.9;
+      }
+      if (aLow.includes("secondary enervate")) {
+        modCc += 2.2;
+      }
+    }
+
+    const incMult = isIncarnon ? 1.65 : 1.0;
+    const wSim: Record<string, unknown> = {
+      weapon_name: resolvedName,
+      slot,
+      shot_type: shotType,
+      is_incarnon: isIncarnon,
+      base_damage_breakdown: {
+        impact: baseBreakdown.impact * incMult,
+        puncture: baseBreakdown.puncture * incMult,
+        slash: baseBreakdown.slash * incMult,
+      },
+      base_crit_chance: baseCc + (isIncarnon ? 0.14 : 0),
+      base_crit_damage: baseCd + (isIncarnon ? 0.5 : 0),
+      base_status_chance: baseSc + (isIncarnon ? 0.12 : 0),
+      base_fire_rate: baseFr,
+      base_multishot: baseMs,
+      magazine_size: magSize,
+      reload_time: reloadT,
+      mod_base_damage: modBase,
+      arcane_base_damage: arcaneBase,
+      mod_multishot: modMs,
+      mod_crit_chance: modCc,
+      mod_crit_damage: modCd,
+      mod_status_chance: 0.6 * elements.length + (guncoActive ? 0.8 : 0),
+      mod_fire_rate: modFr,
+      mod_faction: modFaction,
+      bane_faction: modFaction > 0 ? "Grineer" : "",
+      elemental_mods: elements,
+      gunco_mode: guncoMode,
+      gunco_per_status: guncoActive ? 0.8 : 0,
+      unique_statuses_primed: guncoActive ? 4 : 0,
+      hunter_munitions: hmActive,
+      headshot_rate: arcaneNames.some((a) => a.toLowerCase().includes("deadhead")) ? 0.55 : 0.35,
+      headshot_mult: 3.0,
+    };
+    const refWf: Record<string, unknown> = {
+      warframe_name: "Endgame LR5 Platform",
+      ability_strength_pct: 200,
+      ability_duration_pct: 155,
+      ability_efficiency_pct: 100,
+      ability_range_pct: 145,
+      corrosive_projection: true,
+      molt_augmented_stacks: 250,
+      health_r30: 370,
+      shield_r30: 370,
+      armor: 200,
+      energy_max: 525,
+      rolling_guard: true,
+    };
+    ev = evaluateConfigProfile(wSim, refWf, shards);
+
+    // Structural & math trap diagnostics
+    if (modBase >= 1.0 && arcaneBase >= 3.0) {
+      const altEv = evaluateConfigProfile(
+        { ...wSim, mod_base_damage: 0, mod_faction: Math.max(modFaction, 0.55), bane_faction: "" },
+        refWf,
+        shards
+      );
+      const gain = Math.max(
+        22.0,
+        roundTo(((altEv.mean_sustained_dps - ev.mean_sustained_dps) / Math.max(1, ev.mean_sustained_dps)) * 100, 1)
+      );
+      diagnostics.push({
+        severity: "HIGH",
+        code: "BASE_DAMAGE_DILUTION",
+        title: "Additive Base Damage Dilution (Base Mod + Arcane)",
+        detail:
+          "Stacking Serration/Hornet Strike/Primed Point Blank with a +360%/+480% Arcane dilutes your base damage bucket. Swap the base-damage mod for Primed Bane, Elementalist, or Fire Rate for a multiplicative boost.",
+        estimated_dps_gain_pct: gain,
+      });
+    }
+    if (guncoMode === "multiplicative" && !guncoActive) {
+      const altEv = evaluateConfigProfile(
+        { ...wSim, gunco_per_status: 0.8, unique_statuses_primed: 4 },
+        refWf,
+        shards
+      );
+      const gain = Math.max(
+        45.0,
+        roundTo(((altEv.mean_sustained_dps - ev.mean_sustained_dps) / Math.max(1, ev.mean_sustained_dps)) * 100, 1)
+      );
+      diagnostics.push({
+        severity: "CRITICAL",
+        code: "MISSED_MULTIPLICATIVE_GUNCO",
+        title: `${resolvedName} Has MULTIPLICATIVE GunCO!`,
+        detail: `This projectile weapon multiplies GunCO against base damage. Adding Galvanized Aptitude/Savvy/Shot (+80%/status) increases Sustained DPS by +${gain.toFixed(1)}%!`,
+        estimated_dps_gain_pct: gain,
+      });
+    } else if (guncoMode === "ignored" && guncoActive) {
+      diagnostics.push({
+        severity: "HIGH",
+        code: "WASTED_GUNCO_ON_RADIAL_AOE",
+        title: `Galvanized CO Is Ignored on ${resolvedName}'s Radial AoE`,
+        detail:
+          "Radial explosion attacks ignore Galvanized Aptitude/Savvy/Shot. Replace that slot with Primed Bane, Fire Rate, Critical Damage, or Hunter Munitions.",
+        estimated_dps_gain_pct: 35.0,
+      });
+    }
+    if (modMs <= 0) {
+      diagnostics.push({
+        severity: "HIGH",
+        code: "MISSING_MULTISHOT",
+        title: "Missing Galvanized Multishot Mod",
+        detail:
+          "Multishot is a universal multiplicative bucket that also scales status procs per shot. Slot Galvanized Chamber / Galvanized Hell / Galvanized Diffusion.",
+        estimated_dps_gain_pct: 120.0,
+      });
+    }
+    if (elements.length === 0) {
+      diagnostics.push({
+        severity: "MEDIUM",
+        code: "MISSING_ELEMENTAL_COMBO",
+        title: "No Elemental Mods Detected",
+        detail:
+          "No elemental damage/status mods were detected. Adding Viral (Cold+Toxin), Corrosive (Electric+Toxin), Blast (Heat+Cold), or pure Heat typically adds +150% to +325% effective DPS.",
+        estimated_dps_gain_pct: 45.0,
+      });
+    }
+    if (arcaneNames.length === 0) {
+      diagnostics.push({
+        severity: "MEDIUM",
+        code: "NO_ARCANE_DETECTED",
+        title: "No Weapon Arcane Detected",
+        detail:
+          "No Primary/Secondary Arcane was detected (e.g. Primary Merciless, Deadhead, Frostbite, Cascadia Flare, Secondary Enervate). Adding a Rank 5 Arcane is a huge multiplier.",
+        estimated_dps_gain_pct: 60.0,
+      });
+    }
+    if (mainModNames.length < 6) {
+      diagnostics.push({
+        severity: "INFO",
+        code: "PARTIAL_MOD_LIST",
+        title: `Only ${mainModNames.length} Weapon Mods Parsed`,
+        detail:
+          "Fewer than 6 recognized mods were parsed from the imported text. Check spelling or paste the full 8-mod list for a complete DPS audit.",
+        estimated_dps_gain_pct: 0.0,
+      });
+    }
+
+    computedMetrics = {
+      weapon_family: weaponClass,
+      gunco_mode: guncoMode,
+      sustained_dps: ev.mean_sustained_dps,
+      burst_dps: ev.mean_burst_dps,
+      aoe_dps: ev.mean_aoe_dps,
+      mean_ttk_sec: ev.mean_ttk_sec,
+      total_cc: ev.faction_results.Grineer?.total_cc ?? 0,
+      total_cd: ev.faction_results.Grineer?.total_cd ?? 0,
+      remaining_capacity: cap.remaining_capacity,
+      fits_capacity: cap.fits_capacity,
+    };
+  }
+
+  // Compare against best existing Apex reference build in pack
+  const apexRef = findBestApexReference(pack, resolvedName, normType);
+  const communityDps = Number(computedMetrics.sustained_dps ?? 0) || 0;
+  const apexDps = apexRef ? apexRef.sustained_dps : 0;
+  const dpsDeltaPct = apexDps > 0 ? roundTo(((communityDps - apexDps) / apexDps) * 100, 1) : 0;
+
+  const highTraps = diagnostics.filter((d) => d.severity === "CRITICAL" || d.severity === "HIGH");
+  const signedDelta = `${dpsDeltaPct >= 0 ? "+" : ""}${dpsDeltaPct.toFixed(1)}%`;
+  let verdict: string;
+  if (highTraps.length > 0) {
+    verdict = `Suboptimal — ${highTraps.length} High-Impact Trap(s) Detected (${highTraps[0].code})`;
+  } else if (apexDps > 0 && dpsDeltaPct >= 5.0) {
+    verdict = `Outperforms Apex Baseline (${signedDelta} Sustained DPS)`;
+  } else if (apexDps > 0 && dpsDeltaPct >= -15.0) {
+    verdict = `Competitive LR4-6 Variant (${signedDelta} vs Apex)`;
+  } else if (apexDps > 0) {
+    verdict = `Behind Apex Baseline (${signedDelta} Sustained DPS — Optimizable)`;
+  } else {
+    verdict = "Evaluated by Cephalon Apex Math Engine (No Baseline Comparison Found)";
+  }
+
+  const comparisonVsApex: CommunityComparisonVsApex = {
+    apex_build_id: apexRef ? apexRef.build_id : null,
+    apex_build_title: apexRef ? apexRef.title : "No existing Apex reference build",
+    apex_build_origin: apexRef ? apexRef.build_origin : null,
+    apex_dps: roundTo(apexDps, 1),
+    community_dps: roundTo(communityDps, 1),
+    dps_delta_pct: dpsDeltaPct,
+    verdict,
+    diagnostics,
+  };
+
+  const tierRank =
+    highTraps.length === 0 && communityDps >= 1_000_000
+      ? "S+"
+      : highTraps.length === 0 && communityDps >= 300_000
+        ? "S"
+        : communityDps >= 100_000
+          ? "A"
+          : "B";
+
+  const arcanesOut: ShowcaseArcaneEntry[] = chosenArcanes.map((a) => ({
+    name: a.name,
+    slot_type: a.slot || (normType === "warframe" ? "Warframe" : normType.charAt(0).toUpperCase() + normType.slice(1)),
+    max_rank: a.max_rank ?? 5,
+  }));
+
+  const factionScoresOut: Record<string, ShowcaseFactionScore> = {};
+  for (const [fname, fr] of Object.entries(ev.faction_results)) {
+    factionScoresOut[fname] = {
+      dps: fr.sustained_dps,
+      ttk: fr.est_ttk_sec,
+      sustained_dps: fr.sustained_dps,
+      est_ttk_sec: fr.est_ttk_sec,
+      burst_dps: fr.burst_dps,
+      aoe_dps: fr.aoe_dps,
+      dot_dps: fr.dot_dps,
+      effective_armor: fr.effective_armor,
+      armor_dr: fr.armor_dr,
+      corrosive_strip_pct: fr.corrosive_strip_pct,
+    };
+  }
+
+  const missionScoresOut: Record<string, ShowcaseMissionScore> = {};
+  for (const [mname, ms] of Object.entries(ev.mission_scores)) {
+    missionScoresOut[mname] = {
+      score: ms.score,
+      mission_dps: ms.mission_dps,
+      mission_aoe_dps: ms.mission_aoe_dps,
+    };
+  }
+
+  const notes =
+    `[Community Import · ${sourceLabel}] Evaluated internally by Cephalon Apex Math Engine ` +
+    `(${mainModNames.length} mods, ${arcaneNames.length} arcanes, ${shards.length} shards parsed). Verdict: ${verdict}.`;
+
+  const buildSlug = slugify(`${resolvedName}_${sourceLabel}`) || "import";
+  const buildRecord: ShowcaseBuildRecord = {
+    build_id: `community_import:${normType}:${buildSlug}`,
+    entity_type: normType,
+    entity_name: resolvedName,
+    archetype: "community_import",
+    title: `${resolvedName} — ${sourceLabel}`,
+    tier_rank: tierRank,
+    target_faction: "all",
+    target_mission: "general_sp",
+    build_origin: "community_meta",
+    patch_stale: 0,
+    patch_stale_reason: "",
+    last_verified_patch: pack.latest_patch || "2026.12",
+    forma_count: cap.forma_count,
+    total_drain: cap.total_drain,
+    capacity_max: cap.capacity_max,
+    aura_or_stance: cap.aura_or_stance,
+    exilus_mod: cap.exilus_mod,
+    mod_slots: cap.mod_slots,
+    arcanes: arcanesOut,
+    helminth: null,
+    incarnon_evos: [],
+    archon_shards: shards.map((s) => ({
+      color: s.color,
+      effect_key: s.effect_key,
+      tier: s.tier || "Tauforged",
+    })),
+    computed_metrics: computedMetrics,
+    faction_scores: factionScoresOut,
+    mission_scores: missionScoresOut,
+    playstyle_guide: notes,
+    curated_notes: notes,
+    patch_version: pack.latest_patch || "2026.12",
+  };
+
+  return {
+    ...buildRecord,
+    build: buildRecord,
+    matched_mods: mainModNames,
+    unmatched_lines: unmatchedLines,
+    comparison_vs_apex: comparisonVsApex,
+    fetch_status: fetchStatus,
+    fetch_note: fetchNote,
+    source_url: sourceUrl,
+    source_label: sourceLabel,
+    updated_utc: nowIso,
+    extraction_summary: {
+      matched_mods: mainModNames,
+      aura_or_stance: auraRow ? auraRow.name : null,
+      exilus_mod: exilusRow ? exilusRow.name : null,
+      matched_arcanes: arcaneNames,
+      matched_shards_count: shards.length,
+      entity_resolved: entityResolved,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Unified `/api/master/*`, `/api/weekly/*`, `/api/market/*` Offline Router
 // ---------------------------------------------------------------------------
 
 export async function handleMasterOfflineGet(pathname: string, searchParams: URLSearchParams): Promise<unknown> {
   const pack = await getMasterPack();
   const indexes = getIndexes(pack);
 
+  // 0a. /api/weekly/dashboard
+  if (pathname === "/api/weekly/dashboard") {
+    const online = searchParams.get("online") !== "false";
+    return await getWeeklyDashboardOffline(pack, online);
+  }
+
+  // 0b. /api/market/build-price/{build_id}
+  if (pathname.startsWith("/api/market/build-price/")) {
+    const buildId = decodeURIComponent(pathname.slice("/api/market/build-price/".length));
+    const customHit = loadCustomBuilds().find((b) => b.build_id === buildId);
+    if (customHit) {
+      return computeBuildPriceWithPack(customHit, pack, indexes);
+    }
+    const compactHit = indexes.buildsById.get(buildId);
+    if (!compactHit) {
+      throw new Error(`Build not found: ${buildId}`);
+    }
+    const normalized = normalizeCompactBuild(compactHit, indexes);
+    return computeBuildPriceWithPack(normalized, pack, indexes);
+  }
+
   // 1. /api/master/summary
   if (pathname === "/api/master/summary") {
     const customBuilds = loadCustomBuilds();
     const byTypeMap = new Map<string, { builds: number; entities: Set<string> }>();
     let curatedCount = 0;
+    let communityCount = 0;
     let baselineCount = 0;
     let staleCount = 0;
 
@@ -3431,6 +6149,7 @@ export async function handleMasterOfflineGet(pathname: string, searchParams: URL
       rec.entities.add(b.en);
 
       if (b.origin === "curated_meta") curatedCount += 1;
+      else if (b.origin === "community_meta") communityCount += 1;
       else baselineCount += 1;
       if (b.stale) staleCount += 1;
     }
@@ -3467,6 +6186,7 @@ export async function handleMasterOfflineGet(pathname: string, searchParams: URL
       },
       showcase_by_type,
       curated_builds_count: curatedCount,
+      community_builds_count: communityCount,
       math_baseline_count: baselineCount,
       stale_builds_count: staleCount,
       custom_builds_count: customBuilds.length,
@@ -3721,6 +6441,17 @@ export async function handleMasterOfflineGet(pathname: string, searchParams: URL
 }
 
 export async function handleMasterOfflinePost(pathname: string, body: unknown): Promise<unknown> {
+  if (pathname === "/api/weekly/steel-essence") {
+    const pack = await getMasterPack();
+    return calculateSteelEssenceBudgetOffline(pack, (body || {}) as SteelEssenceBudgetRequest);
+  }
+
+  if (pathname === "/api/master/community/evaluate") {
+    const pack = await getMasterPack();
+    const indexes = getIndexes(pack);
+    return await evaluateCommunityBuildOffline(pack, indexes, (body || {}) as CommunityEvaluateRequestPayload);
+  }
+
   if (pathname === "/api/master/shards/compare") {
     return compareShardConfigsOffline((body || {}) as ShardCompareRequestPayload);
   }

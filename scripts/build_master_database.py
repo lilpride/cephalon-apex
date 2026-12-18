@@ -16,6 +16,7 @@ from pathlib import Path
 
 from wf_helper.db.master_schema import DEFAULT_MASTER_DB, DEFAULT_MASTER_DUCK, open_master_db
 from wf_helper.ingest.archimedea_ingestor import ingest_archimedea_modifiers
+from wf_helper.ingest.community_variations import apply_community_variations
 from wf_helper.ingest.curated_meta_builds import (
     apply_curated_meta_overrides,
     flag_stale_builds_from_patchlogs,
@@ -33,23 +34,27 @@ PACK_OUT = PROJECT_ROOT / "data/packs/wf-master-overframe.wfpack.tar.zst"
 
 
 def build_all(force_download: bool = False) -> dict[str, object]:
-    print("1/6 Ingesting full Warframes, Weapons, Mods, Arcanes, Shards, Factions & Missions...")
+    print("1/7 Ingesting full Warframes, Weapons, Mods, Arcanes, Shards, Factions & Missions...")
     cat_counts = ingest_master_catalogs(MASTER_DB, RAW_DIR, force_download=force_download)
     print("   Catalogs:", cat_counts)
 
-    print("2/6 Ingesting official Wiki EDA & ETA Personal Modifiers, Deviations, Risk Variables & Peely Pix...")
+    print("2/7 Ingesting official Wiki EDA & ETA Personal Modifiers, Deviations, Risk Variables & Peely Pix...")
     arch_counts = ingest_archimedea_modifiers(MASTER_DB, RAW_DIR, force_download=force_download)
     print("   EDA/ETA:", arch_counts)
 
-    print("3/6 Generating & verifying Overframe-grade Showcase Builds across 100% of Warframes & Weapons...")
+    print("3/7 Generating & verifying Overframe-grade Showcase Builds across 100% of Warframes & Weapons...")
     build_counts = generate_all_showcase_builds(MASTER_DB, MASTER_DUCK)
     print("   Showcase Builds (math_baseline):", build_counts)
 
-    print("4/6 Applying Curated LR4-6 Meta & Gimmick Override Layer (75+ hand-tuned endgame builds)...")
+    print("4/7 Applying Curated LR4-6 Meta & Gimmick Override Layer (75+ hand-tuned endgame builds)...")
     curated_counts = apply_curated_meta_overrides(MASTER_DB, MASTER_DUCK)
     print("   Curated Meta Overrides:", curated_counts)
 
-    print("5/6 Running Automatic Patch-Diff Staleness Guard against local patchlogs...")
+    print("5/7 Applying Overframe & YouTube Community Meta Build Variations (36 internally re-evaluated builds)...")
+    community_counts = apply_community_variations(MASTER_DB, MASTER_DUCK)
+    print("   Community Meta Variations:", community_counts)
+
+    print("6/7 Running Automatic Patch-Diff Staleness Guard against local patchlogs...")
     stale_counts = flag_stale_builds_from_patchlogs(MASTER_DB, CORE_DB, master_duck=MASTER_DUCK)
     print("   Patch Staleness Guard:", stale_counts)
 
@@ -65,6 +70,7 @@ def build_all(force_download: bool = False) -> dict[str, object]:
                     "archimedea": arch_counts,
                     "builds": build_counts,
                     "curated": curated_counts,
+                    "community": community_counts,
                     "staleness": stale_counts,
                 }
             ),
@@ -74,7 +80,7 @@ def build_all(force_download: bool = False) -> dict[str, object]:
     conn.commit()
     conn.close()
 
-    print("6/6 Packaging SHA-256 verified downloadable offline pack (.wfpack.tar.zst)...")
+    print("7/7 Packaging SHA-256 verified downloadable offline pack (.wfpack.tar.zst)...")
     manifest = package_offline_bundle(
         MASTER_DB,
         MASTER_DUCK,
@@ -88,6 +94,7 @@ def build_all(force_download: bool = False) -> dict[str, object]:
         "archimedea": arch_counts,
         "builds": build_counts,
         "curated": curated_counts,
+        "community": community_counts,
         "staleness": stale_counts,
         "pack": manifest,
     }

@@ -22,12 +22,17 @@ from wf_helper.companion.tools import decode_build_code, encode_build_code
 from wf_helper.damage_calc import ENEMY_PRESETS, FullLoadoutSpec, simulate_full_loadout
 from wf_helper.db.master_schema import open_master_db
 from wf_helper.db.schema import open_core_db
+from wf_helper.ingest.community_variations import parse_and_evaluate_community_build
 from wf_helper.intel.patchnote_diff import (
     LANDMARK_MECHANICS_REWORKS,
     check_build_staleness,
     get_recent_patchlogs,
 )
 from wf_helper.intel.rag_tutor import ask_tutor
+from wf_helper.intel.weekly_rotations import (
+    calculate_steel_essence_budget,
+    get_weekly_dashboard,
+)
 from wf_helper.intel.worldstate_market import get_worldstate_dashboard, lookup_market_item_price
 from wf_helper.progression.farming_and_leveling import (
     LEVELING_PLAYBOOKS,
@@ -369,6 +374,7 @@ def api_master_summary() -> dict[str, Any]:
             "ready": False,
             "counts": {},
             "curated_builds_count": 0,
+            "community_builds_count": 0,
             "math_baseline_count": 0,
             "stale_builds_count": 0,
         }
@@ -396,9 +402,14 @@ def api_master_summary() -> dict[str, Any]:
             "SELECT COUNT(*) FROM showcase_builds WHERE build_origin = 'curated_meta'"
         ).fetchone()[0]
     )
+    community_count = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM showcase_builds WHERE build_origin = 'community_meta'"
+        ).fetchone()[0]
+    )
     baseline_count = int(
         conn.execute(
-            "SELECT COUNT(*) FROM showcase_builds WHERE build_origin != 'curated_meta' OR build_origin IS NULL"
+            "SELECT COUNT(*) FROM showcase_builds WHERE build_origin = 'math_baseline' OR build_origin IS NULL"
         ).fetchone()[0]
     )
     stale_count = int(
@@ -410,6 +421,7 @@ def api_master_summary() -> dict[str, Any]:
         "counts": counts,
         "showcase_by_type": by_type,
         "curated_builds_count": curated_count,
+        "community_builds_count": community_count,
         "math_baseline_count": baseline_count,
         "stale_builds_count": stale_count,
     }
@@ -421,7 +433,7 @@ def api_master_showcase(
     entity_name: str | None = Query(default=None),
     archetype: str | None = Query(default=None),
     tier_rank: str | None = Query(default=None),
-    origin: str | None = Query(default=None, description="curated_meta | math_baseline"),
+    origin: str | None = Query(default=None, description="curated_meta | community_meta | math_baseline"),
     stale_only: bool = Query(default=False),
     q: str | None = Query(default=None),
     limit: int = Query(default=40, ge=1, le=4000),
@@ -465,7 +477,7 @@ def api_master_showcase(
         WHERE {' AND '.join(clauses)}
         ORDER BY
             CASE tier_rank WHEN 'S+' THEN 0 WHEN 'S' THEN 1 WHEN 'A' THEN 2 WHEN 'B' THEN 3 ELSE 4 END,
-            CASE build_origin WHEN 'curated_meta' THEN 0 ELSE 1 END,
+            CASE build_origin WHEN 'curated_meta' THEN 0 WHEN 'community_meta' THEN 1 ELSE 2 END,
             entity_name ASC
         LIMIT ?
         """,
@@ -779,6 +791,116 @@ def api_archimedea_live(online: bool = Query(default=True)) -> dict[str, Any]:
 @app.post("/api/master/archimedea/solve")
 def api_archimedea_solve(req: ArchimedeaWeekRequest) -> dict[str, Any]:
     return solve_archimedea_week(MASTER_DB_PATH, req)
+
+
+class SteelEssenceBudgetRequest(BaseModel):
+    current_se: int = 0
+    selected_items: list[dict[str, Any]] = []
+    include_incursions_per_week: int = 0
+
+
+class CommunityEvaluateRequest(BaseModel):
+    entity_name: str
+    entity_type: str = "primary"
+    raw_text: str = ""
+    source_url: str = ""
+    source_label: str = "Community Import"
+    online: bool = False
+
+
+@app.get("/api/weekly/dashboard")
+def api_weekly_dashboard(online: bool = Query(default=True)) -> dict[str, Any]:
+    return get_weekly_dashboard(RAW_DIR / "live", online=online)
+
+
+@app.post("/api/weekly/steel-essence")
+def api_weekly_steel_essence(req: SteelEssenceBudgetRequest) -> dict[str, Any]:
+    return calculate_steel_essence_budget(
+        current_se=req.current_se,
+        selected_items=req.selected_items,
+        include_incursions_per_week=req.include_incursions_per_week,
+    )
+
+
+@app.post("/api/master/community/evaluate")
+def api_master_community_evaluate(req: CommunityEvaluateRequest) -> dict[str, Any]:
+    if not MASTER_DB_PATH.exists():
+        raise HTTPException(status_code=404, detail="Master database not initialized")
+    return parse_and_evaluate_community_build(
+        master_db=MASTER_DB_PATH,
+        entity_name=req.entity_name,
+        entity_type=req.entity_type,
+        raw_text=req.raw_text,
+        source_url=req.source_url,
+        source_label=req.source_label,
+        online=req.online,
+    )
+
+
+@app.get("/api/market/build-price/{build_id:path}")
+def api_market_build_price(build_id: str, online: bool = Query(default=False)) -> dict[str, Any]:
+    if not MASTER_DB_PATH.exists():
+        raise HTTPException(status_code=404, detail="Master database not initialized")
+    try:
+        from wf_helper.intel.market_pricing import (
+            build_compact_price_index,
+            estimate_build_platinum_cost,
+            load_prices_snapshot,
+            refresh_build_live_prices,
+        )
+    except ImportError as exc:
+        raise HTTPException(status_code=501, detail=f"Market pricing engine unavailable: {exc}") from exc
+
+    conn = open_master_db(MASTER_DB_PATH)
+    row = conn.execute("SELECT * FROM showcase_builds WHERE build_id = ?", (build_id,)).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"Build not found: {build_id}")
+
+    build_dict = dict(row)
+    for jcol in (
+        "aura_or_stance_json",
+        "exilus_mod_json",
+        "mod_slots_json",
+        "arcanes_json",
+        "helminth_json",
+        "incarnon_evos_json",
+        "archon_shards_json",
+    ):
+        build_dict[jcol.removesuffix("_json")] = json.loads(build_dict.get(jcol) or "null")
+
+    price_index = build_compact_price_index(
+        master_db_path=MASTER_DB_PATH,
+        cache_dir=RAW_DIR,
+        online=False,
+    )
+    live_refresh_failed = False
+    if online:
+        try:
+            live_entries = refresh_build_live_prices(build_dict, cache_dir=RAW_DIR)
+            price_index.update(live_entries)
+        except Exception:  # noqa: BLE001
+            live_refresh_failed = True
+    _ = live_refresh_failed
+
+    snapshot = load_prices_snapshot(RAW_DIR / "wfm_prices_snapshot.json")
+    snapshot_utc = str(snapshot.get("updated_utc") or "") if isinstance(snapshot, dict) else ""
+
+    # Pull user's owned items from local profile if present
+    owned_items: set[str] = set()
+    if DB_PATH.exists():
+        try:
+            profile = load_profile(DB_PATH)
+            owned_items = set(profile.owned_items)
+        except Exception:  # noqa: BLE001
+            owned_items = set()
+
+    return estimate_build_platinum_cost(
+        build=build_dict,
+        price_index=price_index,
+        owned_items=owned_items,
+        snapshot_utc=snapshot_utc or None,
+    )
 
 
 # Mount local Warframe media assets (portraits/icons) BEFORE the root SPA mount

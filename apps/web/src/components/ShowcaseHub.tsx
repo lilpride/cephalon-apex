@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { apiGet, apiPost, getRuntimeMode } from "../api";
 import { getMasterPack, resolveEntityImage } from "../masterOffline";
+import { useNetworkMode } from "../networkMode";
 import {
   CUSTOM_BUILDS_UPDATED_EVENT,
   deleteCustomBuild,
@@ -26,6 +27,7 @@ interface MasterSummary {
   ready?: boolean;
   counts?: Record<string, number>;
   curated_builds_count?: number;
+  community_builds_count?: number;
   math_baseline_count?: number;
   stale_builds_count?: number;
 }
@@ -64,6 +66,102 @@ interface ShowcaseDetailRaw extends ShowcaseListItem {
   playstyle_guide?: string;
 }
 
+interface CommunityDiagnosticFinding {
+  severity: string;
+  code: string;
+  title: string;
+  detail?: string;
+  explanation?: string;
+  recommendation?: string;
+  estimated_dps_gain_pct?: number;
+}
+
+interface CommunityEvaluateResponse extends ShowcaseDetailRaw {
+  source_url?: string;
+  source_label?: string;
+  fetch_status?: string;
+  fetch_note?: string;
+  extraction_summary?: {
+    matched_mods: string[];
+    aura_or_stance: string | null;
+    exilus_mod: string | null;
+    matched_arcanes: string[];
+    matched_shards_count: number;
+    entity_resolved: boolean;
+  };
+  comparison_vs_apex?: {
+    apex_build_id: string | null;
+    apex_build_title: string;
+    apex_build_origin: string | null;
+    apex_dps: number;
+    community_dps: number;
+    dps_delta_pct: number;
+    verdict: string;
+    diagnostics: CommunityDiagnosticFinding[];
+  };
+}
+
+interface CompactPackPriceEntry {
+  slug?: string;
+  r0?: number;
+  max?: number;
+  tradable?: boolean;
+  acq?: string;
+  src?: string;
+  parts?: string[];
+}
+
+interface BuildPriceItemGear {
+  name: string;
+  entity_type: string;
+  r0_plat: number;
+  max_plat: number;
+  tradable: boolean;
+  owned: boolean;
+  slug: string;
+  src: string;
+  acq: string;
+  parts?: string[];
+}
+
+interface BuildPriceItemMod {
+  name: string;
+  slot: string;
+  r0_plat: number;
+  max_plat: number;
+  tradable: boolean;
+  owned: boolean;
+  slug: string;
+  src: string;
+  acq: string;
+}
+
+interface BuildPriceItemArcane {
+  name: string;
+  r0_plat: number;
+  max_plat: number;
+  tradable: boolean;
+  owned: boolean;
+  slug: string;
+  src: string;
+  acq: string;
+}
+
+interface BuildPriceResponse {
+  gear: BuildPriceItemGear;
+  mods: BuildPriceItemMod[];
+  arcanes: BuildPriceItemArcane[];
+  full_build_r0_plat: number;
+  full_build_maxed_plat: number;
+  missing_only_r0_plat: number;
+  missing_only_maxed_plat: number;
+  owned_savings_r0_plat: number;
+  owned_savings_maxed_plat: number;
+  missing_tradable_count: number;
+  untradable_farm_items: Array<{ name: string; kind: string; acq: string }>;
+  snapshot_utc?: string;
+}
+
 interface ArsenalConfigEntry {
   configCode: string;
   shortLabel: string;
@@ -77,6 +175,7 @@ interface ArsenalGearGroup {
   entity_name: string;
   builds: ArsenalConfigEntry[];
   hasCurated: boolean;
+  hasCommunity: boolean;
   hasCustom: boolean;
   hasStale: boolean;
   staleReason: string;
@@ -107,7 +206,7 @@ interface CatalogMod {
 }
 
 type CategoryFilter = "all" | "warframe" | "primary" | "secondary" | "melee" | "archgun";
-type OriginFilter = "all" | "curated_meta" | "math_baseline" | "custom";
+type OriginFilter = "all" | "curated_meta" | "community_meta" | "math_baseline" | "custom";
 type PickerTarget =
   | { kind: "mod"; index: number }
   | { kind: "aura" }
@@ -171,8 +270,9 @@ function configLetterLabel(index: number): string {
 function configOriginSortRank(origin?: string): number {
   const norm = (origin ?? "").trim().toLowerCase();
   if (norm === "curated_meta") return 0;
-  if (norm === "user_custom" || norm === "custom") return 2;
-  return 1;
+  if (norm === "community_meta") return 1;
+  if (norm === "user_custom" || norm === "custom") return 3;
+  return 2;
 }
 
 function configArchetypeSortRank(build: ShowcaseListItem): number {
@@ -196,6 +296,20 @@ function deriveConfigLabels(build: ShowcaseListItem): { shortLabel: string; tabS
   const origin = (build.build_origin ?? "").trim().toLowerCase();
   if (origin === "curated_meta") {
     return { shortLabel: "★ Curated", tabSubLabel: "Curated Meta" };
+  }
+  if (origin === "community_meta") {
+    const rawTitle = (build.title ?? "").trim();
+    const dashParts = rawTitle.split(/\s[—–-]\s/);
+    const tail = (dashParts.length > 1 ? dashParts.slice(1).join(" - ") : rawTitle)
+      .replace(/\s*\(overframe\s*\/\s*yt\)\s*$/i, "")
+      .trim();
+    const cleaned =
+      tail && tail.toLowerCase() !== (build.entity_name ?? "").trim().toLowerCase()
+        ? tail.length > 26
+          ? `${tail.slice(0, 24).trim()}…`
+          : tail
+        : "Overframe / YT";
+    return { shortLabel: "★ Overframe/YT", tabSubLabel: cleaned };
   }
   if (origin === "user_custom" || origin === "custom") {
     const rawTitle = (build.title ?? "").trim();
@@ -280,6 +394,325 @@ function deriveConfigLabels(build: ShowcaseListItem): { shortLabel: string; tabS
 function hasFullBuildDetails(item: ShowcaseListItem): item is ShowcaseDetailRaw {
   const candidate = item as ShowcaseDetailRaw;
   return Array.isArray(candidate.mod_slots) && candidate.mod_slots.length > 0;
+}
+
+const COMMUNITY_BADGE_STYLE: React.CSSProperties = {
+  color: "var(--jade)",
+  background: "linear-gradient(90deg, rgba(74, 184, 161, 0.14), rgba(212, 175, 100, 0.14))",
+  borderColor: "var(--gold)",
+};
+
+const SAMPLE_COMMUNITY_PASTES: Record<string, { label: string; url: string; text: string }> = {
+  primary: {
+    label: "Overframe Blast+Corrosive Guide",
+    url: "https://overframe.gg/build/example-blast-corrosive/",
+    text: `Exilus: Sinister Reach
+Mods:
+- Galvanized Chamber
+- Critical Delay
+- Vital Sense
+- Vile Acceleration
+- Serration
+- Thermite Rounds
+- Primed Cryo Rounds
+- Rifle Elementalist
+Arcane: Primary Merciless
+Shards: 2x Tauforged Emerald Corrosive Stacks, 2x Crimson Primary Status Chance, 1x Amber Parkour Velocity`,
+  },
+  secondary: {
+    label: "Overframe Pure Heat Flare Guide",
+    url: "https://overframe.gg/build/example-heat-flare/",
+    text: `Exilus: Lethal Momentum
+Mods:
+- Galvanized Diffusion
+- Galvanized Shot
+- Creeping Bullseye
+- Primed Target Cracker
+- Lethal Torrent
+- Primed Heated Charge
+- Scorch
+- Pistol Elementalist
+Arcane: Cascadia Flare
+Shards: 2x Tauforged Topaz Secondary Crit Chance, 1x Amber Cast Speed`,
+  },
+  melee: {
+    label: "YouTube Melee Influence Guide",
+    url: "https://overframe.gg/build/example-melee-influence/",
+    text: `Mods:
+- Condition Overload
+- Blood Rush
+- Weeping Wounds
+- Galvanized Steel
+- Berserker Fury
+- Shocking Touch
+- Primed Reach
+- Galvanized Elementalist
+Arcane: Melee Influence
+Shards: 3x Tauforged Violet Melee Crit Damage, 2x Amber Parkour Velocity`,
+  },
+  warframe: {
+    label: "Overframe Steel Path Shield-Gate Guide",
+    url: "https://overframe.gg/build/example-sp-warframe/",
+    text: `Aura: Corrosive Projection
+Exilus: Primed Sure Footed
+Mods:
+- Blind Rage
+- Transient Fortitude
+- Primed Continuity
+- Stretch
+- Primed Flow
+- Rolling Guard
+- Catalyzing Shields
+- Equilibrium
+Arcanes: Molt Augmented, Arcane Energize
+Shards: 2x Tauforged Crimson Ability Strength, 2x Amber Cast Speed, 1x Azure Max Energy`,
+  },
+};
+
+function formatPrimePartLabel(partSlug: string, setSlug: string): string {
+  const base = setSlug.endsWith("_set") ? setSlug.slice(0, -4) : setSlug;
+  let rest = partSlug;
+  if (base && rest.startsWith(`${base}_`)) {
+    rest = rest.slice(base.length + 1);
+  }
+  if (rest !== "blueprint" && rest.endsWith("_blueprint")) {
+    rest = rest.slice(0, -"_blueprint".length);
+  }
+  return rest
+    .split("_")
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(" ");
+}
+
+function formatPriceSourceMeta(src: string): { label: string; className: string } {
+  switch ((src || "").toLowerCase()) {
+    case "wfm_live":
+      return { label: "WFM Live", className: "tag tag-jade" };
+    case "wfm_snapshot":
+      return { label: "WFM Snapshot", className: "tag tag-gold" };
+    case "tier_estimate":
+      return { label: "Est.", className: "tag" };
+    default:
+      return { label: "Farm", className: "tag" };
+  }
+}
+
+function formatSlotKindLabel(slot: string, entityType: string): string {
+  const norm = (slot || "").toLowerCase();
+  if (norm === "aura_or_stance") return entityType === "melee" ? "Stance" : "Aura / Stance";
+  if (norm === "exilus") return "Exilus";
+  if (norm === "mod") return "Mod Slot";
+  if (norm === "arcane") return "Arcane";
+  return slot || "Mod";
+}
+
+function computeBuildPriceFromPack(
+  build: ShowcaseBuildRecord,
+  priceMap: Map<string, CompactPackPriceEntry>,
+  snapshotUtc: string
+): BuildPriceResponse {
+  const lookup = (name: string, fallbackAcq: string): CompactPackPriceEntry => {
+    const low = name.trim().toLowerCase();
+    const direct = priceMap.get(low);
+    if (direct) return direct;
+    if (low.endsWith(" set")) {
+      const stripped = priceMap.get(low.slice(0, -4));
+      if (stripped) return stripped;
+    }
+    return {
+      slug: "",
+      r0: 0,
+      max: 0,
+      tradable: false,
+      acq: fallbackAcq,
+      src: "untradable",
+    };
+  };
+
+  const gp = build.entity_name
+    ? lookup(
+        build.entity_name,
+        build.entity_type === "warframe"
+          ? "Untradable — Quest / Boss / Clan Dojo / Circuit"
+          : "Untradable — Incarnon / Adversary / Quest / Clan Dojo"
+      )
+    : { slug: "", r0: 0, max: 0, tradable: false, acq: "Unknown", src: "untradable" };
+  const gearTradable = Boolean(gp.tradable);
+  const gearR0 = gearTradable ? Number(gp.r0 ?? 0) : 0;
+  const gearMax = gearTradable ? Number(gp.max ?? gearR0) : 0;
+
+  const gear: BuildPriceItemGear = {
+    name: build.entity_name,
+    entity_type: build.entity_type,
+    r0_plat: gearR0,
+    max_plat: gearMax,
+    tradable: gearTradable,
+    owned: false,
+    slug: String(gp.slug || ""),
+    src: String(gp.src || "untradable"),
+    acq: String(gp.acq || ""),
+    parts: Array.isArray(gp.parts) ? gp.parts : undefined,
+  };
+
+  const modEntries: Array<{ slot: string; name: string }> = [];
+  if (build.aura_or_stance?.name?.trim()) {
+    modEntries.push({ slot: "aura_or_stance", name: build.aura_or_stance.name.trim() });
+  }
+  if (build.exilus_mod?.name?.trim()) {
+    modEntries.push({ slot: "exilus", name: build.exilus_mod.name.trim() });
+  }
+  for (const s of build.mod_slots || []) {
+    if (s?.name?.trim()) {
+      modEntries.push({ slot: "mod", name: s.name.trim() });
+    }
+  }
+
+  const mods: BuildPriceItemMod[] = modEntries.map((entry) => {
+    const mp = lookup(entry.name, "Untradable — Quest / Login / Mission Drop");
+    const tradable = Boolean(mp.tradable);
+    const r0 = tradable ? Number(mp.r0 ?? 0) : 0;
+    const maxP = tradable ? Number(mp.max ?? r0) : 0;
+    return {
+      name: entry.name,
+      slot: entry.slot,
+      r0_plat: r0,
+      max_plat: maxP,
+      tradable,
+      owned: false,
+      slug: String(mp.slug || ""),
+      src: String(mp.src || "untradable"),
+      acq: String(mp.acq || ""),
+    };
+  });
+
+  const arcanes: BuildPriceItemArcane[] = (build.arcanes || [])
+    .map((a) => getArcaneName(a).trim())
+    .filter(Boolean)
+    .map((name) => {
+      const ap = lookup(name, "Untradable — Event / Syndicate / Mission Reward");
+      const tradable = Boolean(ap.tradable);
+      const r0 = tradable ? Number(ap.r0 ?? 0) : 0;
+      const maxP = tradable ? Number(ap.max ?? r0) : 0;
+      return {
+        name,
+        r0_plat: r0,
+        max_plat: maxP,
+        tradable,
+        owned: false,
+        slug: String(ap.slug || ""),
+        src: String(ap.src || "untradable"),
+        acq: String(ap.acq || ""),
+      };
+    });
+
+  let fullR0 = 0;
+  let fullMax = 0;
+  let missingTradableCount = 0;
+  const untradableFarmItems: Array<{ name: string; kind: string; acq: string }> = [];
+
+  const all: Array<{ kind: string; row: { name: string; tradable: boolean; r0_plat: number; max_plat: number; acq: string } }> = [
+    { kind: "gear", row: gear },
+    ...mods.map((m) => ({ kind: "mod", row: m })),
+    ...arcanes.map((a) => ({ kind: "arcane", row: a })),
+  ];
+
+  for (const { kind, row } of all) {
+    if (!row.name) continue;
+    if (row.tradable) {
+      fullR0 += row.r0_plat;
+      fullMax += row.max_plat;
+      missingTradableCount += 1;
+    } else {
+      untradableFarmItems.push({ name: row.name, kind, acq: row.acq });
+    }
+  }
+
+  return {
+    gear,
+    mods,
+    arcanes,
+    full_build_r0_plat: fullR0,
+    full_build_maxed_plat: fullMax,
+    missing_only_r0_plat: fullR0,
+    missing_only_maxed_plat: fullMax,
+    owned_savings_r0_plat: 0,
+    owned_savings_maxed_plat: 0,
+    missing_tradable_count: missingTradableCount,
+    untradable_farm_items: untradableFarmItems,
+    snapshot_utc: snapshotUtc || new Date().toISOString(),
+  };
+}
+
+function applyClientOwnershipToPrice(
+  raw: BuildPriceResponse,
+  opts: {
+    hasOwnedItems: boolean;
+    hasOwnedMods: boolean;
+    hasOwnedArcanes: boolean;
+    isOwnedItem: (name: string) => boolean;
+    isOwnedMod: (name: string) => boolean;
+    isOwnedArcane: (name: string) => boolean;
+  }
+): BuildPriceResponse {
+  const gear: BuildPriceItemGear = {
+    ...raw.gear,
+    owned: Boolean(raw.gear.owned || (opts.hasOwnedItems && opts.isOwnedItem(raw.gear.name))),
+  };
+  const mods: BuildPriceItemMod[] = (raw.mods || []).map((m) => ({
+    ...m,
+    owned: Boolean(m.owned || (opts.hasOwnedMods && opts.isOwnedMod(m.name))),
+  }));
+  const arcanes: BuildPriceItemArcane[] = (raw.arcanes || []).map((a) => ({
+    ...a,
+    owned: Boolean(a.owned || (opts.hasOwnedArcanes && opts.isOwnedArcane(a.name))),
+  }));
+
+  let fullR0 = 0;
+  let fullMax = 0;
+  let missingR0 = 0;
+  let missingMax = 0;
+  let missingTradableCount = 0;
+  const untradableFarmItems: Array<{ name: string; kind: string; acq: string }> = [];
+
+  const all: Array<{
+    kind: string;
+    row: { name: string; tradable: boolean; owned: boolean; r0_plat: number; max_plat: number; acq: string };
+  }> = [
+    { kind: "gear", row: gear },
+    ...mods.map((m) => ({ kind: "mod", row: m })),
+    ...arcanes.map((a) => ({ kind: "arcane", row: a })),
+  ];
+
+  for (const { kind, row } of all) {
+    if (!row.name) continue;
+    if (row.tradable) {
+      fullR0 += row.r0_plat;
+      fullMax += row.max_plat;
+      if (!row.owned) {
+        missingR0 += row.r0_plat;
+        missingMax += row.max_plat;
+        missingTradableCount += 1;
+      }
+    } else if (!row.owned) {
+      untradableFarmItems.push({ name: row.name, kind, acq: row.acq });
+    }
+  }
+
+  return {
+    ...raw,
+    gear,
+    mods,
+    arcanes,
+    full_build_r0_plat: fullR0,
+    full_build_maxed_plat: fullMax,
+    missing_only_r0_plat: missingR0,
+    missing_only_maxed_plat: missingMax,
+    owned_savings_r0_plat: fullR0 - missingR0,
+    owned_savings_maxed_plat: fullMax - missingMax,
+    missing_tradable_count: missingTradableCount,
+    untradable_farm_items: untradableFarmItems,
+  };
 }
 
 const SHARD_COLORS_STYLE: Record<string, { color: string; bg: string; border: string }> = {
@@ -727,15 +1160,20 @@ export default function ShowcaseHub({
   const configTabIdPrefix = useId();
   const factionCaptionId = useId();
   const missionCaptionId = useId();
+  const priceCaptionId = useId();
   const modDialogTitleId = useId();
   const shareDialogTitleId = useId();
+  const communityDialogTitleId = useId();
 
+  const { isOnline } = useNetworkMode();
   const { isOwnedItem, isOwnedMod, isOwnedArcane, ownedCount, inventory } = useTennoInventory();
   const hasOwnedMods = inventory.ownedMods.length > 0;
   const hasOwnedArcanes = inventory.ownedArcanes.length > 0;
 
   // Ensure master pack + /media/manifest.json probe settle so EntityThumb always picks local artwork
   const [packReady, setPackReady] = useState(false);
+  const packPricesRef = useRef<Map<string, CompactPackPriceEntry>>(new Map());
+  const packSnapshotUtcRef = useRef<string>("");
 
   // Summary & list state
   const [summary, setSummary] = useState<MasterSummary | null>(null);
@@ -765,6 +1203,16 @@ export default function ShowcaseHub({
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [showShardBreakdown, setShowShardBreakdown] = useState(false);
 
+  // Per-Build Platinum Cost & Shopping List state
+  const [buildPriceRaw, setBuildPriceRaw] = useState<BuildPriceResponse | null>(null);
+  const [buildPriceLoading, setBuildPriceLoading] = useState(false);
+  const [buildPriceRefreshing, setBuildPriceRefreshing] = useState(false);
+  const [buildPriceNotice, setBuildPriceNotice] = useState<string | null>(null);
+  const [priceRankMode, setPriceRankMode] = useState<"maxed" | "r0">("maxed");
+  const [showPriceTable, setShowPriceTable] = useState(true);
+  const priceCacheRef = useRef<Map<string, BuildPriceResponse>>(new Map());
+  const priceReqSeqRef = useRef(0);
+
   // Mod Picker native <dialog>
   const modDialogRef = useRef<HTMLDialogElement | null>(null);
   const [pickerTarget, setPickerTarget] = useState<PickerTarget | null>(null);
@@ -781,6 +1229,17 @@ export default function ShowcaseHub({
   const [importCodeInput, setImportCodeInput] = useState("");
   const [importCodeError, setImportCodeError] = useState<string | null>(null);
 
+  // Sync / Import Community Build (Overframe / YT) native <dialog>
+  const communityDialogRef = useRef<HTMLDialogElement | null>(null);
+  const [communityEntityName, setCommunityEntityName] = useState("");
+  const [communityEntityType, setCommunityEntityType] = useState<"warframe" | "primary" | "secondary" | "melee">("primary");
+  const [communitySourceUrl, setCommunitySourceUrl] = useState("");
+  const [communitySourceLabel, setCommunitySourceLabel] = useState("Overframe High-Vote");
+  const [communityRawText, setCommunityRawText] = useState("");
+  const [communityEvaluating, setCommunityEvaluating] = useState(false);
+  const [communityError, setCommunityError] = useState<string | null>(null);
+  const [communityResult, setCommunityResult] = useState<CommunityEvaluateResponse | null>(null);
+
   // In-memory cache of fetched build details for 0ms Config A/B/C switching
   const detailCacheRef = useRef<Map<string, ShowcaseBuildRecord>>(new Map());
   const detailReqSeqRef = useRef(0);
@@ -795,13 +1254,31 @@ export default function ShowcaseHub({
     setShareCopied(false);
     setImportCodeError(null);
   });
+  useDialogLightDismiss(communityDialogRef, () => {
+    setCommunityError(null);
+  });
 
-  // Load master pack metadata once so image resolver has manifest & local media probe ready
+  // Load master pack metadata once so image resolver & local pricing fallback are ready
   useEffect(() => {
     let mounted = true;
     getMasterPack()
-      .then(() => {
-        if (mounted) setPackReady(true);
+      .then((pack) => {
+        if (!mounted) return;
+        const packWithPrices = pack as unknown as {
+          prices?: Record<string, CompactPackPriceEntry>;
+          generated_utc?: string;
+        };
+        if (packWithPrices.prices && typeof packWithPrices.prices === "object") {
+          const map = new Map<string, CompactPackPriceEntry>();
+          for (const [k, v] of Object.entries(packWithPrices.prices)) {
+            if (v && typeof v === "object") {
+              map.set(k.trim().toLowerCase(), v);
+            }
+          }
+          packPricesRef.current = map;
+        }
+        packSnapshotUtcRef.current = packWithPrices.generated_utc || "";
+        setPackReady(true);
       })
       .catch(() => {});
     return () => {
@@ -844,7 +1321,11 @@ export default function ShowcaseHub({
     const params = new URLSearchParams();
     params.set("limit", "3500");
     if (category !== "all") params.set("entity_type", category);
-    if (originFilter === "curated_meta" || originFilter === "math_baseline") {
+    if (
+      originFilter === "curated_meta" ||
+      originFilter === "community_meta" ||
+      originFilter === "math_baseline"
+    ) {
       params.set("origin", originFilter);
     }
     if (tierFilter !== "all") params.set("tier_rank", tierFilter);
@@ -934,6 +1415,7 @@ export default function ShowcaseHub({
 
       const primaryBuild = sortedRaw[0];
       let hasCurated = false;
+      let hasCommunity = false;
       let hasCustom = false;
       let hasStale = false;
       let staleReason = "";
@@ -946,6 +1428,7 @@ export default function ShowcaseHub({
 
       for (const b of sortedRaw) {
         if (b.build_origin === "curated_meta") hasCurated = true;
+        if (b.build_origin === "community_meta") hasCommunity = true;
         if (isCustomOrigin(b.build_origin)) hasCustom = true;
         if (b.patch_stale) {
           hasStale = true;
@@ -980,6 +1463,7 @@ export default function ShowcaseHub({
         entity_name: primaryBuild.entity_name || "Unknown",
         builds: configEntries,
         hasCurated,
+        hasCommunity,
         hasCustom,
         hasStale,
         staleReason,
@@ -997,9 +1481,11 @@ export default function ShowcaseHub({
       if (filterPrioritizesTier) {
         if (a.bestTierRank !== b.bestTierRank) return a.bestTierRank - b.bestTierRank;
         if (a.hasCurated !== b.hasCurated) return a.hasCurated ? -1 : 1;
+        if (a.hasCommunity !== b.hasCommunity) return a.hasCommunity ? -1 : 1;
         return a.entity_name.localeCompare(b.entity_name);
       }
       if (a.hasCurated !== b.hasCurated) return a.hasCurated ? -1 : 1;
+      if (a.hasCommunity !== b.hasCommunity) return a.hasCommunity ? -1 : 1;
       if (a.bestTierRank !== b.bestTierRank) return a.bestTierRank - b.bestTierRank;
       if (a.hasCustom !== b.hasCustom) return a.hasCustom ? -1 : 1;
       return a.entity_name.localeCompare(b.entity_name);
@@ -1605,6 +2091,209 @@ export default function ShowcaseHub({
 
   const shownBuild = isEditing && draftBuild ? draftBuild : activeBuild;
 
+  // Fetch Per-Build Platinum Cost & Shopping List (re-runs on active build change or AlecaFrame inventory update)
+  useEffect(() => {
+    if (!shownBuild) {
+      setBuildPriceRaw(null);
+      setBuildPriceLoading(false);
+      setBuildPriceNotice(null);
+      return;
+    }
+
+    const reqSeq = ++priceReqSeqRef.current;
+    setBuildPriceNotice(null);
+
+    // When editing a draft in-memory, compute live from master pack prices immediately
+    if (isEditing && draftBuild) {
+      if (packPricesRef.current.size > 0) {
+        setBuildPriceRaw(
+          computeBuildPriceFromPack(draftBuild, packPricesRef.current, packSnapshotUtcRef.current)
+        );
+      }
+      setBuildPriceLoading(false);
+      return;
+    }
+
+    const cached = priceCacheRef.current.get(shownBuild.build_id);
+    if (cached) {
+      setBuildPriceRaw(cached);
+    } else {
+      setBuildPriceLoading(true);
+    }
+
+    apiGet<BuildPriceResponse>(
+      `/api/market/build-price/${encodeURIComponent(shownBuild.build_id)}?online=false`
+    )
+      .then((res) => {
+        if (priceReqSeqRef.current !== reqSeq) return;
+        if (res && res.gear) {
+          priceCacheRef.current.set(shownBuild.build_id, res);
+          setBuildPriceRaw(res);
+        } else if (packPricesRef.current.size > 0) {
+          const fallback = computeBuildPriceFromPack(
+            shownBuild,
+            packPricesRef.current,
+            packSnapshotUtcRef.current
+          );
+          setBuildPriceRaw(fallback);
+        }
+        setBuildPriceLoading(false);
+      })
+      .catch(() => {
+        if (priceReqSeqRef.current !== reqSeq) return;
+        if (packPricesRef.current.size > 0) {
+          const fallback = computeBuildPriceFromPack(
+            shownBuild,
+            packPricesRef.current,
+            packSnapshotUtcRef.current
+          );
+          priceCacheRef.current.set(shownBuild.build_id, fallback);
+          setBuildPriceRaw(fallback);
+        } else if (!cached) {
+          setBuildPriceRaw(null);
+        }
+        setBuildPriceLoading(false);
+      });
+  }, [shownBuild?.build_id, isEditing, draftBuild, ownedCount, packReady]);
+
+  async function handleRefreshLiveBuildPrice() {
+    if (!shownBuild || !isOnline || buildPriceRefreshing) return;
+    setBuildPriceRefreshing(true);
+    setBuildPriceNotice(null);
+    try {
+      const res = await apiGet<BuildPriceResponse>(
+        `/api/market/build-price/${encodeURIComponent(shownBuild.build_id)}?online=true`
+      );
+      if (res && res.gear) {
+        priceCacheRef.current.set(shownBuild.build_id, res);
+        setBuildPriceRaw(res);
+        setBuildPriceNotice("Live 48h warframe.market prices refreshed.");
+      }
+    } catch {
+      setBuildPriceNotice("Live refresh unavailable for this custom/offline build — showing cached snapshot.");
+    } finally {
+      setBuildPriceRefreshing(false);
+    }
+  }
+
+  // Overlay live browser AlecaFrame/Tenno Profile inventory onto server/offline prices
+  const effectiveBuildPrice = useMemo<BuildPriceResponse | null>(() => {
+    if (!buildPriceRaw) return null;
+    return applyClientOwnershipToPrice(buildPriceRaw, {
+      hasOwnedItems: ownedCount > 0,
+      hasOwnedMods,
+      hasOwnedArcanes,
+      isOwnedItem,
+      isOwnedMod,
+      isOwnedArcane,
+    });
+  }, [
+    buildPriceRaw,
+    ownedCount,
+    hasOwnedMods,
+    hasOwnedArcanes,
+    isOwnedItem,
+    isOwnedMod,
+    isOwnedArcane,
+  ]);
+
+  function openCommunitySyncDialog() {
+    const target = shownBuild;
+    const rawType = (target?.entity_type || "primary").toLowerCase();
+    const mappedType: "warframe" | "primary" | "secondary" | "melee" =
+      rawType === "warframe" || rawType === "primary" || rawType === "secondary" || rawType === "melee"
+        ? rawType
+        : "primary";
+    setCommunityEntityName(target?.entity_name || "Torid");
+    setCommunityEntityType(mappedType);
+    setCommunitySourceUrl("");
+    setCommunitySourceLabel("Overframe High-Vote");
+    setCommunityRawText("");
+    setCommunityError(null);
+    setCommunityResult(null);
+    communityDialogRef.current?.showModal();
+  }
+
+  function loadSampleCommunityPaste() {
+    const sample = SAMPLE_COMMUNITY_PASTES[communityEntityType] ?? SAMPLE_COMMUNITY_PASTES.primary;
+    setCommunitySourceLabel(sample.label);
+    setCommunitySourceUrl(sample.url);
+    setCommunityRawText(sample.text);
+    setCommunityError(null);
+  }
+
+  async function handleEvaluateCommunityBuild() {
+    const cleanName = communityEntityName.trim();
+    const cleanText = communityRawText.trim();
+    const cleanUrl = communitySourceUrl.trim();
+    if (!cleanName) {
+      setCommunityError("Enter a Warframe or Weapon name first.");
+      return;
+    }
+    if (!cleanText && !cleanUrl) {
+      setCommunityError("Paste a build mod list (or click Load Sample Overframe Paste) to evaluate.");
+      return;
+    }
+    setCommunityEvaluating(true);
+    setCommunityError(null);
+    try {
+      const res = await apiPost<CommunityEvaluateResponse>("/api/master/community/evaluate", {
+        entity_name: cleanName,
+        entity_type: communityEntityType,
+        raw_text: cleanText,
+        source_url: cleanUrl,
+        source_label: communitySourceLabel.trim() || "Overframe / YT Import",
+        online: isOnline,
+      });
+      setCommunityResult(res);
+    } catch (err) {
+      setCommunityError(
+        err instanceof Error
+          ? err.message
+          : "Unable to evaluate community build. Ensure the build text includes recognized Warframe mods."
+      );
+    } finally {
+      setCommunityEvaluating(false);
+    }
+  }
+
+  function handleSaveCommunityResultAsConfig() {
+    if (!communityResult) return;
+    const norm = normalizeBuildDetail(communityResult);
+    const slug = `${norm.entity_name}_${communitySourceLabel || "community"}`
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+    const toSave: ShowcaseBuildRecord = {
+      ...norm,
+      build_id: `custom:community:${norm.entity_type}:${slug}:${Date.now()}`,
+      build_origin: "user_custom",
+      archetype: "community_import",
+      patch_stale: 0,
+      patch_stale_reason: "",
+    };
+
+    const nextList = saveCustomBuild(toSave);
+    detailCacheRef.current.set(toSave.build_id, toSave);
+    setCustomBuilds(nextList);
+
+    // Ensure filters don't hide the newly saved Config tab
+    if (originFilter !== "all" && originFilter !== "custom") {
+      setOriginFilter("all");
+    }
+    if (category !== "all" && category !== toSave.entity_type) {
+      setCategory("all");
+    }
+
+    setSelectedGearKey(makeGearKey(toSave.entity_type, toSave.entity_name));
+    setActiveBuild(toSave);
+    setSelectedBuildId(toSave.build_id);
+    setIsEditing(false);
+    setDraftBuild(null);
+    setSaveNotice(`Saved "${toSave.title}" as a Config tab in Arsenal!`);
+    communityDialogRef.current?.close();
+  }
+
   const liveCapacity = useMemo(() => {
     if (!shownBuild) return { totalDrain: 0, capacityMax: 60, formaCount: 0 };
     if (isEditing) return recalculateCapacity(shownBuild);
@@ -1635,9 +2324,10 @@ export default function ShowcaseHub({
   }, [modCatalog, pickerTarget, shownBuild, showAllCompatMods, modPickerQuery]);
 
   // Summary counts
-  const curatedTotal = summary?.curated_builds_count ?? 75;
-  const baselineTotal = summary?.math_baseline_count ?? 2820;
-  const grandTotalBuilds = curatedTotal + baselineTotal + customBuilds.length;
+  const curatedTotal = summary?.curated_builds_count ?? summary?.counts?.curated_count ?? 75;
+  const communityTotal = summary?.community_builds_count ?? summary?.counts?.community_count ?? 36;
+  const baselineTotal = summary?.math_baseline_count ?? summary?.counts?.math_baseline_count ?? 2820;
+  const grandTotalBuilds = curatedTotal + communityTotal + baselineTotal + customBuilds.length;
   const wfCatalogCount = summary?.counts?.warframes_full ?? 121;
   const weaponCatalogCount = summary?.counts?.weapons_full ?? 703;
   const staleTotal = summary?.stale_builds_count ?? 0;
@@ -1712,9 +2402,9 @@ export default function ShowcaseHub({
         <div>
           <h1 id={headingId}>Better-Overframe Showcase &amp; Custom Mod Editor</h1>
           <p className="page-lead">
-            {grandTotalBuilds.toLocaleString()} Endgame Builds ({curatedTotal} Curated Meta ·{" "}
-            {baselineTotal.toLocaleString()} Math Baseline
-            {customBuilds.length > 0 ? ` · ${customBuilds.length} My Custom` : ""}) across{" "}
+            {grandTotalBuilds.toLocaleString()} Endgame Builds · Curated Meta ({curatedTotal}) ·{" "}
+            Community Variations ({communityTotal}) · Math Baseline ({baselineTotal.toLocaleString()})
+            {customBuilds.length > 0 ? ` · My Custom (${customBuilds.length})` : ""} across{" "}
             {wfCatalogCount} Warframes &middot; {weaponCatalogCount} Weapons.
           </p>
         </div>
@@ -1790,6 +2480,7 @@ export default function ShowcaseHub({
             >
               <option value="all">All Origins</option>
               <option value="curated_meta">Curated Meta Only (Hand-Tuned)</option>
+              <option value="community_meta">Community Meta (Overframe / YT)</option>
               <option value="math_baseline">Math Baseline Only</option>
               <option value="custom">My Custom Builds ({customBuilds.length})</option>
             </select>
@@ -1975,6 +2666,15 @@ export default function ShowcaseHub({
                             CURATED
                           </span>
                         )}
+                        {group.hasCommunity && (
+                          <span
+                            className="tag"
+                            style={{ ...COMMUNITY_BADGE_STYLE, fontSize: "0.62rem" }}
+                            title="Includes Overframe / YouTube Community Meta variation"
+                          >
+                            COMMUNITY
+                          </span>
+                        )}
                         {group.hasCustom && (
                           <span className="tag tag-jade" style={{ fontSize: "0.62rem" }}>
                             CUSTOM
@@ -2076,7 +2776,7 @@ export default function ShowcaseHub({
             </div>
           ) : (
             <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: "1.1rem", minWidth: 0 }}>
-              {/* Top Arsenal Config Switcher Bar (CONFIG A / B / C ... + Fork Config) */}
+              {/* Top Arsenal Config Switcher Bar (CONFIG A / B / C ... + Fork Config + Sync Overframe / YT) */}
               {activeGroupConfigs.length > 0 && (
                 <div
                   className="panel"
@@ -2084,6 +2784,7 @@ export default function ShowcaseHub({
                     marginTop: 0,
                     padding: "0.45rem 1rem 0",
                     display: "flex",
+                    flexWrap: "wrap",
                     alignItems: "stretch",
                     justifyContent: "space-between",
                     gap: "0.75rem",
@@ -2096,7 +2797,7 @@ export default function ShowcaseHub({
                     role="tablist"
                     aria-label="Loadout Configs"
                     style={{
-                      flex: "1 1 0%",
+                      flex: "1 1 260px",
                       minWidth: 0,
                       marginBottom: 0,
                       borderBottom: "none",
@@ -2108,6 +2809,7 @@ export default function ShowcaseHub({
                       const isTabActive =
                         cfg.build.build_id === selectedBuildId || (activeGroupConfigs.length === 1 && idx === 0);
                       const isCuratedCfg = cfg.build.build_origin === "curated_meta";
+                      const isCommunityCfg = cfg.build.build_origin === "community_meta";
                       const isCustomCfg = isCustomOrigin(cfg.build.build_origin);
                       const isStaleCfg = Boolean(cfg.build.patch_stale);
 
@@ -2163,17 +2865,30 @@ export default function ShowcaseHub({
                               className={
                                 isCuratedCfg
                                   ? "tag tag-gold"
-                                  : isCustomCfg
-                                    ? "tag tag-jade"
-                                    : cfg.build.tier_rank === "S+"
-                                      ? "tag tag-gold"
-                                      : cfg.build.tier_rank === "S"
-                                        ? "tag tag-jade"
-                                        : "tag"
+                                  : isCommunityCfg
+                                    ? "tag"
+                                    : isCustomCfg
+                                      ? "tag tag-jade"
+                                      : cfg.build.tier_rank === "S+"
+                                        ? "tag tag-gold"
+                                        : cfg.build.tier_rank === "S"
+                                          ? "tag tag-jade"
+                                          : "tag"
                               }
-                              style={{ fontSize: "0.58rem", padding: "0.03rem 0.32rem", lineHeight: 1.3 }}
+                              style={{
+                                ...(isCommunityCfg ? COMMUNITY_BADGE_STYLE : {}),
+                                fontSize: "0.58rem",
+                                padding: "0.03rem 0.32rem",
+                                lineHeight: 1.3,
+                              }}
                             >
-                              {isCuratedCfg ? "★ META" : isCustomCfg ? "CUSTOM" : cfg.build.tier_rank}
+                              {isCuratedCfg
+                                ? "★ META"
+                                : isCommunityCfg
+                                  ? "★ OVERFRAME/YT"
+                                  : isCustomCfg
+                                    ? "CUSTOM"
+                                    : cfg.build.tier_rank}
                             </span>
                             {isStaleCfg && (
                               <span
@@ -2199,7 +2914,15 @@ export default function ShowcaseHub({
                     })}
                   </div>
 
-                  <div style={{ display: "flex", alignItems: "center", flex: "none", paddingBottom: "0.45rem" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "0.45rem",
+                      flex: "none",
+                      paddingBottom: "0.45rem",
+                    }}
+                  >
                     <button
                       type="button"
                       className="btn btn-secondary"
@@ -2208,6 +2931,20 @@ export default function ShowcaseHub({
                       style={{ fontSize: "0.76rem", padding: "0.36rem 0.72rem", whiteSpace: "nowrap" }}
                     >
                       + Fork Config
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={openCommunitySyncDialog}
+                      disabled={isEditing}
+                      style={{
+                        ...COMMUNITY_BADGE_STYLE,
+                        fontSize: "0.76rem",
+                        padding: "0.36rem 0.72rem",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      + Sync Overframe / YT
                     </button>
                   </div>
                 </div>
@@ -2256,16 +2993,25 @@ export default function ShowcaseHub({
                           className={
                             shownBuild.build_origin === "curated_meta"
                               ? "tag tag-gold"
-                              : isCustomOrigin(shownBuild.build_origin)
-                                ? "tag tag-jade"
-                                : "tag"
+                              : shownBuild.build_origin === "community_meta"
+                                ? "tag"
+                                : isCustomOrigin(shownBuild.build_origin)
+                                  ? "tag tag-jade"
+                                  : "tag"
+                          }
+                          style={
+                            shownBuild.build_origin === "community_meta"
+                              ? COMMUNITY_BADGE_STYLE
+                              : undefined
                           }
                         >
                           {shownBuild.build_origin === "curated_meta"
                             ? "CURATED META"
-                            : isCustomOrigin(shownBuild.build_origin)
-                              ? "MY CUSTOM BUILD"
-                              : "MATH BASELINE"}
+                            : shownBuild.build_origin === "community_meta"
+                              ? "COMMUNITY META · OVERFRAME / YT"
+                              : isCustomOrigin(shownBuild.build_origin)
+                                ? "MY CUSTOM BUILD"
+                                : "MATH BASELINE"}
                         </span>
                         <span className="tag mono">
                           Verified: {shownBuild.last_verified_patch || shownBuild.patch_version}
@@ -2846,6 +3592,416 @@ export default function ShowcaseHub({
                 </div>
               </div>
 
+              {/* Per-Build Platinum Cost & Shopping List Panel */}
+              <div className="panel" style={{ marginTop: 0 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "0.6rem",
+                    marginBottom: "0.85rem",
+                  }}
+                >
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.45rem" }}>
+                    <h3 className="panel-title" style={{ margin: 0, fontSize: "0.95rem" }}>
+                      Platinum Cost &amp; Shopping List
+                    </h3>
+                    {!isOnline && (
+                      <span
+                        className="tag"
+                        style={{ fontSize: "0.68rem", color: "var(--text-muted)" }}
+                        title="Offline Mode active — prices come from the local 48h warframe.market snapshot"
+                      >
+                        Offline Snapshot
+                      </span>
+                    )}
+                    {effectiveBuildPrice?.snapshot_utc && (
+                      <span className="mono" style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>
+                        Snapshot {effectiveBuildPrice.snapshot_utc.slice(0, 10)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.4rem" }}>
+                    <div
+                      role="group"
+                      aria-label="Platinum rank pricing toggle"
+                      style={{
+                        display: "inline-flex",
+                        border: "1px solid var(--border-subtle)",
+                        borderRadius: "var(--radius-sm)",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        aria-pressed={priceRankMode === "maxed"}
+                        onClick={() => setPriceRankMode("maxed")}
+                        style={{
+                          appearance: "none",
+                          border: 0,
+                          cursor: "pointer",
+                          fontSize: "0.72rem",
+                          fontWeight: 600,
+                          padding: "0.3rem 0.6rem",
+                          background: priceRankMode === "maxed" ? "var(--gold-soft)" : "var(--bg-input)",
+                          color: priceRankMode === "maxed" ? "var(--gold)" : "var(--text-secondary)",
+                        }}
+                      >
+                        Maxed R10/R5
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={priceRankMode === "r0"}
+                        onClick={() => setPriceRankMode("r0")}
+                        style={{
+                          appearance: "none",
+                          border: 0,
+                          borderLeft: "1px solid var(--border-subtle)",
+                          cursor: "pointer",
+                          fontSize: "0.72rem",
+                          fontWeight: 600,
+                          padding: "0.3rem 0.6rem",
+                          background: priceRankMode === "r0" ? "var(--gold-soft)" : "var(--bg-input)",
+                          color: priceRankMode === "r0" ? "var(--gold)" : "var(--text-secondary)",
+                        }}
+                      >
+                        Unranked R0
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={!isOnline || buildPriceRefreshing || isEditing}
+                      onClick={handleRefreshLiveBuildPrice}
+                      title={
+                        !isOnline
+                          ? "Switch to Online Mode in the sidebar to refresh live warframe.market 48h stats"
+                          : isEditing
+                            ? "Save your edited build first to refresh live warframe.market prices"
+                            : "Fetch fresh 48h closed-trade statistics from warframe.market for this build"
+                      }
+                      style={{ fontSize: "0.73rem", padding: "0.3rem 0.65rem", whiteSpace: "nowrap" }}
+                    >
+                      {buildPriceRefreshing ? "Refreshing…" : "Live Refresh (warframe.market)"}
+                    </button>
+
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => setShowPriceTable((v) => !v)}
+                      style={{ fontSize: "0.73rem", padding: "0.3rem 0.6rem", whiteSpace: "nowrap" }}
+                    >
+                      {showPriceTable ? "Hide Table" : "Show Shopping List"}
+                    </button>
+                  </div>
+                </div>
+
+                {buildPriceNotice && (
+                  <div
+                    role="status"
+                    className="finding-item"
+                    style={{
+                      marginBottom: "0.75rem",
+                      padding: "0.5rem 0.75rem",
+                      fontSize: "0.78rem",
+                      color: "var(--jade)",
+                      borderColor: "rgba(74, 184, 161, 0.4)",
+                    }}
+                  >
+                    {buildPriceNotice}
+                  </div>
+                )}
+
+                {buildPriceLoading && !effectiveBuildPrice ? (
+                  <div style={{ fontSize: "0.84rem", color: "var(--text-secondary)" }}>
+                    Calculating Warframe.Market platinum valuation &amp; subtracting owned inventory...
+                  </div>
+                ) : !effectiveBuildPrice ? (
+                  <div style={{ fontSize: "0.84rem", color: "var(--text-secondary)" }}>
+                    Platinum pricing unavailable for this build yet.
+                  </div>
+                ) : (() => {
+                  const isMaxMode = priceRankMode === "maxed";
+                  const fullPlat = isMaxMode
+                    ? effectiveBuildPrice.full_build_maxed_plat
+                    : effectiveBuildPrice.full_build_r0_plat;
+                  const missingPlat = isMaxMode
+                    ? effectiveBuildPrice.missing_only_maxed_plat
+                    : effectiveBuildPrice.missing_only_r0_plat;
+                  const savingsPlat = isMaxMode
+                    ? effectiveBuildPrice.owned_savings_maxed_plat
+                    : effectiveBuildPrice.owned_savings_r0_plat;
+                  const farmItems = effectiveBuildPrice.untradable_farm_items || [];
+                  const allOwnedTradable = effectiveBuildPrice.missing_tradable_count === 0;
+
+                  const shoppingRows: Array<{
+                    key: string;
+                    name: string;
+                    slotLabel: string;
+                    tradable: boolean;
+                    owned: boolean;
+                    r0Plat: number;
+                    maxPlat: number;
+                    slug: string;
+                    src: string;
+                    acq: string;
+                    parts?: string[];
+                  }> = [];
+
+                  if (effectiveBuildPrice.gear?.name) {
+                    const g = effectiveBuildPrice.gear;
+                    shoppingRows.push({
+                      key: `gear-${g.name}`,
+                      name: g.name,
+                      slotLabel: `Gear (${g.entity_type.toUpperCase()})`,
+                      tradable: g.tradable,
+                      owned: g.owned,
+                      r0Plat: g.r0_plat,
+                      maxPlat: g.max_plat,
+                      slug: g.slug,
+                      src: g.src,
+                      acq: g.acq,
+                      parts: g.parts,
+                    });
+                  }
+                  effectiveBuildPrice.mods.forEach((m, idx) => {
+                    shoppingRows.push({
+                      key: `mod-${idx}-${m.name}`,
+                      name: m.name,
+                      slotLabel: formatSlotKindLabel(m.slot, shownBuild.entity_type),
+                      tradable: m.tradable,
+                      owned: m.owned,
+                      r0Plat: m.r0_plat,
+                      maxPlat: m.max_plat,
+                      slug: m.slug,
+                      src: m.src,
+                      acq: m.acq,
+                    });
+                  });
+                  effectiveBuildPrice.arcanes.forEach((a, idx) => {
+                    shoppingRows.push({
+                      key: `arcane-${idx}-${a.name}`,
+                      name: a.name,
+                      slotLabel: "Arcane",
+                      tradable: a.tradable,
+                      owned: a.owned,
+                      r0Plat: a.r0_plat,
+                      maxPlat: a.max_plat,
+                      slug: a.slug,
+                      src: a.src,
+                      acq: a.acq,
+                    });
+                  });
+
+                  return (
+                    <>
+                      {/* 3 Crisp KPI Tiles */}
+                      <div className="grid-3" style={{ marginBottom: showPriceTable ? "0.9rem" : 0 }}>
+                        <div className="kpi-tile" style={{ padding: "0.75rem 0.9rem" }}>
+                          <div className="kpi-label">Full Build Value ({isMaxMode ? "Maxed" : "R0"})</div>
+                          <div className="kpi-value" style={{ color: "var(--gold)" }}>
+                            ~{fullPlat.toLocaleString()}p
+                          </div>
+                          <div className="kpi-sub mono">
+                            R0: ~{effectiveBuildPrice.full_build_r0_plat.toLocaleString()}p · Maxed: ~
+                            {effectiveBuildPrice.full_build_maxed_plat.toLocaleString()}p
+                          </div>
+                        </div>
+
+                        <div
+                          className="kpi-tile"
+                          style={{
+                            padding: "0.75rem 0.9rem",
+                            borderColor: allOwnedTradable ? "rgba(74, 184, 161, 0.4)" : undefined,
+                          }}
+                        >
+                          <div className="kpi-label">Your Missing Cost (Owned Subtracted)</div>
+                          <div
+                            className="kpi-value"
+                            style={{ color: allOwnedTradable ? "var(--jade)" : "var(--text-primary)" }}
+                          >
+                            {allOwnedTradable
+                              ? fullPlat > 0
+                                ? "0p — All Owned!"
+                                : "0p — Farm / Owned"
+                              : `~${missingPlat.toLocaleString()}p`}
+                          </div>
+                          <div className="kpi-sub">
+                            {allOwnedTradable
+                              ? "Every tradable piece in this build is in your inventory."
+                              : `${effectiveBuildPrice.missing_tradable_count} tradable item${
+                                  effectiveBuildPrice.missing_tradable_count === 1 ? "" : "s"
+                                } remaining to buy`}
+                          </div>
+                        </div>
+
+                        <div className="kpi-tile" style={{ padding: "0.75rem 0.9rem" }}>
+                          <div className="kpi-label">Owned Savings &amp; Farm Items</div>
+                          <div
+                            className="kpi-value"
+                            style={{ color: savingsPlat > 0 ? "var(--jade)" : "var(--text-secondary)" }}
+                          >
+                            Saved ~{savingsPlat.toLocaleString()}p
+                          </div>
+                          <div className="kpi-sub">
+                            {farmItems.length > 0
+                              ? `${farmItems.length} untradable farm item${farmItems.length === 1 ? "" : "s"} (${farmItems
+                                  .slice(0, 2)
+                                  .map((f) => f.name)
+                                  .join(", ")}${farmItems.length > 2 ? "…" : ""})`
+                              : "No untradable farm blockers"}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Expandable Semantic Itemized Shopping Table */}
+                      {showPriceTable && shoppingRows.length > 0 && (
+                        <div
+                          tabIndex={0}
+                          role="region"
+                          aria-labelledby={priceCaptionId}
+                          className="table-wrapper"
+                        >
+                          <table className="data-table">
+                            <caption id={priceCaptionId}>
+                              Itemized Platinum shopping list for {shownBuild.entity_name} ({shoppingRows.length} build
+                              components — {isMaxMode ? "Maxed R10/R5" : "Unranked R0"} totals highlighted).
+                            </caption>
+                            <thead>
+                              <tr>
+                                <th scope="col">Item</th>
+                                <th scope="col">Slot</th>
+                                <th scope="col">Status</th>
+                                <th scope="col">Plat (R0 / Maxed)</th>
+                                <th scope="col">Source / Acquisition</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {shoppingRows.map((row) => {
+                                const srcMeta = formatPriceSourceMeta(row.src);
+                                return (
+                                  <tr key={row.key}>
+                                    <th scope="row" style={{ minWidth: "170px" }}>
+                                      <div>{row.name}</div>
+                                      {row.parts && row.parts.length > 0 && (
+                                        <div
+                                          style={{
+                                            display: "flex",
+                                            flexWrap: "wrap",
+                                            gap: "0.25rem",
+                                            marginTop: "0.3rem",
+                                          }}
+                                        >
+                                          {row.parts.map((partSlug) => (
+                                            <span
+                                              key={partSlug}
+                                              className="tag"
+                                              style={{
+                                                fontSize: "0.62rem",
+                                                padding: "0.04rem 0.32rem",
+                                                fontWeight: 500,
+                                              }}
+                                            >
+                                              {formatPrimePartLabel(partSlug, row.slug)}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </th>
+                                    <td style={{ whiteSpace: "nowrap", color: "var(--text-secondary)" }}>
+                                      {row.slotLabel}
+                                    </td>
+                                    <td style={{ whiteSpace: "nowrap" }}>
+                                      {row.owned ? (
+                                        <span className="tag tag-jade">✓ Owned</span>
+                                      ) : row.tradable ? (
+                                        <span className="tag tag-warn">Need to Buy</span>
+                                      ) : (
+                                        <span className="tag">Untradable Farm</span>
+                                      )}
+                                    </td>
+                                    <td className="mono" style={{ whiteSpace: "nowrap" }}>
+                                      {row.tradable ? (
+                                        <span>
+                                          <span
+                                            style={{
+                                              color: !isMaxMode ? "var(--gold)" : "var(--text-muted)",
+                                              fontWeight: !isMaxMode ? 700 : 400,
+                                            }}
+                                          >
+                                            {row.r0Plat}p
+                                          </span>
+                                          {" / "}
+                                          <span
+                                            style={{
+                                              color: isMaxMode ? "var(--gold)" : "var(--text-muted)",
+                                              fontWeight: isMaxMode ? 700 : 400,
+                                            }}
+                                          >
+                                            {row.maxPlat}p
+                                          </span>
+                                        </span>
+                                      ) : (
+                                        <span style={{ color: "var(--text-muted)" }}>—</span>
+                                      )}
+                                    </td>
+                                    <td style={{ minWidth: "200px" }}>
+                                      <div
+                                        style={{
+                                          display: "flex",
+                                          flexWrap: "wrap",
+                                          alignItems: "center",
+                                          gap: "0.35rem",
+                                          marginBottom: row.acq ? "0.18rem" : 0,
+                                        }}
+                                      >
+                                        <span className={srcMeta.className} style={{ fontSize: "0.65rem" }}>
+                                          {srcMeta.label}
+                                        </span>
+                                        {isOnline && row.slug && (
+                                          <a
+                                            href={`https://warframe.market/items/${encodeURIComponent(row.slug)}`}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            style={{
+                                              fontSize: "0.72rem",
+                                              color: "var(--jade)",
+                                              textDecoration: "underline",
+                                              whiteSpace: "nowrap",
+                                            }}
+                                          >
+                                            warframe.market ↗
+                                          </a>
+                                        )}
+                                      </div>
+                                      {row.acq && (
+                                        <div
+                                          style={{
+                                            fontSize: "0.73rem",
+                                            color: "var(--text-secondary)",
+                                            lineHeight: 1.35,
+                                          }}
+                                        >
+                                          {row.acq}
+                                        </div>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+
               {/* Playstyle & Gimmick Notes */}
               <div className="panel" style={{ marginTop: 0 }}>
                 <h3 className="panel-title" style={{ fontSize: "0.94rem" }}>
@@ -2856,13 +4012,27 @@ export default function ShowcaseHub({
                   <div
                     className="finding-item"
                     style={{
-                      borderColor: "var(--border-strong)",
-                      background: "var(--gold-soft)",
+                      borderColor:
+                        shownBuild.build_origin === "community_meta"
+                          ? "rgba(74, 184, 161, 0.45)"
+                          : "var(--border-strong)",
+                      background:
+                        shownBuild.build_origin === "community_meta"
+                          ? "linear-gradient(90deg, rgba(74, 184, 161, 0.1), rgba(212, 175, 100, 0.1))"
+                          : "var(--gold-soft)",
                       marginBottom: "0.65rem",
                     }}
                   >
-                    <div className="kpi-label" style={{ color: "var(--gold)", marginBottom: "0.25rem" }}>
-                      Curated Meta Callout
+                    <div
+                      className="kpi-label"
+                      style={{
+                        color: shownBuild.build_origin === "community_meta" ? "var(--jade)" : "var(--gold)",
+                        marginBottom: "0.25rem",
+                      }}
+                    >
+                      {shownBuild.build_origin === "community_meta"
+                        ? "Community Meta Variation (Overframe / YT)"
+                        : "Curated Meta Callout"}
                     </div>
                     <p style={{ margin: 0, fontSize: "0.86rem", color: "var(--text-primary)", overflowWrap: "anywhere" }}>
                       {shownBuild.curated_notes}
@@ -3220,6 +4390,409 @@ export default function ShowcaseHub({
               </button>
             </div>
           </div>
+        </div>
+      </dialog>
+
+      {/* Native <dialog>: Sync / Import Community Build (Overframe / YT) — Modern Web Guidance compliant */}
+      <dialog
+        ref={communityDialogRef}
+        aria-labelledby={communityDialogTitleId}
+        {...({ closedby: "any" } as Record<string, string>)}
+        style={{
+          width: "min(760px, 95vw)",
+          maxHeight: "88vh",
+          padding: "1.25rem",
+          borderRadius: "var(--radius-md)",
+          border: "1px solid var(--border-strong)",
+          background: "var(--bg-elevated)",
+          color: "var(--text-primary)",
+          boxShadow: "var(--shadow-card)",
+          overscrollBehavior: "contain",
+          overflowY: "auto",
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: "0.75rem",
+            marginBottom: "0.9rem",
+          }}
+        >
+          <div>
+            <h1
+              id={communityDialogTitleId}
+              style={{ fontFamily: "var(--font-display)", fontSize: "1.12rem", margin: 0, color: "var(--gold)" }}
+            >
+              Sync / Import Community Build (Overframe / YT)
+            </h1>
+            <p style={{ margin: "0.2rem 0 0", fontSize: "0.78rem", color: "var(--text-secondary)" }}>
+              Re-evaluates any Overframe or YouTube build internally through Cephalon Apex&apos;s Damage, 7-Faction ×
+              8-Mission, and Multiplier Trap Engine — never blindly trusts stale external DPS numbers.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => communityDialogRef.current?.close()}
+            style={{ padding: "0.35rem 0.75rem", fontSize: "0.8rem", flex: "none" }}
+          >
+            Close
+          </button>
+        </div>
+
+        <div style={{ display: "grid", gap: "0.85rem" }}>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+              gap: "0.7rem",
+            }}
+          >
+            <div className="field">
+              <label htmlFor="community-entity-name">Gear Name (Warframe or Weapon)</label>
+              <input
+                id="community-entity-name"
+                type="text"
+                placeholder="Torid, Saryn Prime, Glaive Prime, Dual Toxocyst..."
+                value={communityEntityName}
+                onChange={(e) => setCommunityEntityName(e.target.value)}
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="community-entity-type">Slot Type</label>
+              <select
+                id="community-entity-type"
+                value={communityEntityType}
+                onChange={(e) =>
+                  setCommunityEntityType(
+                    e.target.value as "warframe" | "primary" | "secondary" | "melee"
+                  )
+                }
+              >
+                <option value="primary">Primary</option>
+                <option value="secondary">Secondary</option>
+                <option value="melee">Melee</option>
+                <option value="warframe">Warframe</option>
+              </select>
+            </div>
+
+            <div className="field">
+              <label htmlFor="community-source-label">Source / Creator Label</label>
+              <input
+                id="community-source-label"
+                type="text"
+                placeholder="Overframe High-Vote, YouTube Guide..."
+                value={communitySourceLabel}
+                onChange={(e) => setCommunitySourceLabel(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="field">
+            <label htmlFor="community-source-url">
+              Source URL (Optional — Overframe / YouTube Link){" "}
+              <span className="mono" style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>
+                {isOnline ? "Online URL fetch enabled (4s timeout)" : "Offline Mode — parses pasted text locally"}
+              </span>
+            </label>
+            <input
+              id="community-source-url"
+              type="text"
+              placeholder="https://overframe.gg/build/... or https://youtube.com/watch?v=..."
+              value={communitySourceUrl}
+              onChange={(e) => setCommunitySourceUrl(e.target.value)}
+            />
+          </div>
+
+          <div className="field">
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "0.5rem",
+              }}
+            >
+              <label htmlFor="community-raw-text" style={{ margin: 0 }}>
+                Build Mods / Arcanes / Shards Paste Box
+              </label>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={loadSampleCommunityPaste}
+                style={{ fontSize: "0.72rem", padding: "0.24rem 0.58rem" }}
+              >
+                Load Sample Overframe Paste
+              </button>
+            </div>
+            <textarea
+              id="community-raw-text"
+              autoFocus
+              rows={6}
+              placeholder="Paste mod names, Arcanes, and Archon Shards from Overframe, YouTube descriptions, or Discord (e.g. Galvanized Chamber, Critical Delay, Vital Sense, Primary Merciless, 2x Tauforged Emerald Corrosive)..."
+              value={communityRawText}
+              onChange={(e) => setCommunityRawText(e.target.value)}
+              style={{ fontSize: "0.82rem", lineHeight: 1.45 }}
+            />
+          </div>
+
+          {communityError && (
+            <div className="tag tag-danger" role="alert" style={{ padding: "0.45rem 0.65rem" }}>
+              {communityError}
+            </div>
+          )}
+
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "0.55rem", alignItems: "center" }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={communityEvaluating}
+              onClick={handleEvaluateCommunityBuild}
+            >
+              {communityEvaluating
+                ? "Re-Evaluating with Apex Math Engine…"
+                : "Re-Evaluate with Cephalon Apex Math Engine"}
+            </button>
+            {communityResult && (
+              <button
+                type="button"
+                className="btn"
+                onClick={handleSaveCommunityResultAsConfig}
+                style={{
+                  color: "var(--jade)",
+                  background: "var(--jade-soft)",
+                  borderColor: "rgba(74, 184, 161, 0.5)",
+                }}
+              >
+                Save as Config Tab in Arsenal
+              </button>
+            )}
+          </div>
+
+          {/* Internal Re-Evaluation Results View */}
+          {communityResult && (() => {
+            const cmp = communityResult.comparison_vs_apex;
+            const ext = communityResult.extraction_summary;
+            const diagnostics = cmp?.diagnostics ?? [];
+            const deltaPct = Number(cmp?.dps_delta_pct ?? 0);
+            const deltaColor =
+              deltaPct >= 0
+                ? "var(--jade)"
+                : deltaPct >= -15
+                  ? "var(--amber)"
+                  : "var(--vermilion)";
+            const deltaTagClass =
+              deltaPct >= 0
+                ? "tag tag-jade"
+                : deltaPct >= -15
+                  ? "tag tag-warn"
+                  : "tag tag-danger";
+
+            return (
+              <div
+                style={{
+                  display: "grid",
+                  gap: "0.85rem",
+                  paddingTop: "0.85rem",
+                  borderTop: "1px solid var(--border-strong)",
+                }}
+              >
+                {communityResult.fetch_note && (
+                  <div
+                    role="status"
+                    style={{ fontSize: "0.76rem", color: "var(--text-secondary)" }}
+                  >
+                    <span className="tag" style={{ marginRight: "0.4rem", fontSize: "0.66rem" }}>
+                      {communityResult.fetch_status || "parsed"}
+                    </span>
+                    {communityResult.fetch_note}
+                  </div>
+                )}
+
+                {/* Side-by-Side Comparison Card: Imported Build DPS vs Apex Best Config DPS */}
+                <div
+                  className="finding-item"
+                  style={{
+                    marginBottom: 0,
+                    borderColor: "var(--border-strong)",
+                    background: "var(--bg-surface)",
+                  }}
+                >
+                  <div className="finding-head" style={{ marginBottom: "0.6rem" }}>
+                    <strong style={{ color: "var(--gold)", fontSize: "0.9rem" }}>
+                      Head-to-Head Engine Verification — {communityResult.entity_name}
+                    </strong>
+                    <div style={{ display: "flex", gap: "0.35rem", flexWrap: "wrap" }}>
+                      <span className="tag tag-gold" style={{ fontWeight: 700 }}>
+                        Tier {communityResult.tier_rank}
+                      </span>
+                      <span className={deltaTagClass} style={{ fontWeight: 700 }}>
+                        {deltaPct >= 0 ? `+${deltaPct.toFixed(1)}%` : `${deltaPct.toFixed(1)}%`} vs Apex
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="grid-2" style={{ gap: "0.7rem", marginBottom: "0.65rem" }}>
+                    <div className="kpi-tile" style={{ padding: "0.65rem 0.8rem" }}>
+                      <div className="kpi-label">Imported Community Build DPS</div>
+                      <div className="kpi-value" style={{ color: deltaColor }}>
+                        {formatDps(cmp?.community_dps ?? communityResult.computed_metrics?.sustained_dps)}
+                      </div>
+                      <div className="kpi-sub mono">
+                        {communityResult.total_drain ?? 0}/{communityResult.capacity_max ?? 60} Drain ·{" "}
+                        {communityResult.forma_count ?? 0} Forma
+                      </div>
+                    </div>
+
+                    <div className="kpi-tile" style={{ padding: "0.65rem 0.8rem" }}>
+                      <div className="kpi-label">Apex Best Config DPS</div>
+                      <div className="kpi-value" style={{ color: "var(--gold)" }}>
+                        {cmp && cmp.apex_dps > 0 ? formatDps(cmp.apex_dps) : "—"}
+                      </div>
+                      <div className="kpi-sub" style={{ overflowWrap: "anywhere" }}>
+                        {cmp?.apex_build_title || "No existing Apex baseline"}
+                      </div>
+                    </div>
+                  </div>
+
+                  {cmp?.verdict && (
+                    <div
+                      style={{
+                        fontSize: "0.82rem",
+                        color: "var(--text-primary)",
+                        padding: "0.45rem 0.65rem",
+                        borderRadius: "var(--radius-sm)",
+                        background: "var(--bg-input)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <strong style={{ color: "var(--gold)" }}>Verdict:</strong> {cmp.verdict}
+                    </div>
+                  )}
+                </div>
+
+                {/* Internal Multiplier & Trap Audit */}
+                <div>
+                  <div className="kpi-label" style={{ marginBottom: "0.45rem" }}>
+                    Internal Multiplier &amp; Trap Audit ({diagnostics.length})
+                  </div>
+                  {diagnostics.length === 0 ? (
+                    <div
+                      className="finding-item"
+                      style={{
+                        marginBottom: 0,
+                        borderColor: "rgba(74, 184, 161, 0.45)",
+                        background: "var(--jade-soft)",
+                        color: "var(--jade)",
+                        fontSize: "0.84rem",
+                        fontWeight: 600,
+                      }}
+                    >
+                      ✓ Clean Multiplier Distribution — No additive base-damage dilution or mod traps detected.
+                    </div>
+                  ) : (
+                    <div style={{ display: "grid", gap: "0.45rem" }}>
+                      {diagnostics.map((d, idx) => {
+                        const sev = (d.severity || "INFO").toUpperCase();
+                        const sevClass =
+                          sev === "CRITICAL" || sev === "HIGH"
+                            ? "tag tag-danger"
+                            : sev === "MEDIUM"
+                              ? "tag tag-warn"
+                              : "tag";
+                        return (
+                          <div
+                            key={`${d.code}-${idx}`}
+                            className="finding-item"
+                            style={{ marginBottom: 0, padding: "0.65rem 0.8rem" }}
+                          >
+                            <div className="finding-head" style={{ marginBottom: "0.25rem" }}>
+                              <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "0.35rem" }}>
+                                <span className={sevClass} style={{ fontSize: "0.66rem" }}>
+                                  {sev}
+                                </span>
+                                <span className="tag mono" style={{ fontSize: "0.66rem" }}>
+                                  {d.code}
+                                </span>
+                                <strong style={{ fontSize: "0.83rem" }}>{d.title}</strong>
+                              </div>
+                              {typeof d.estimated_dps_gain_pct === "number" && d.estimated_dps_gain_pct > 0 && (
+                                <span className="tag tag-jade mono" style={{ fontSize: "0.66rem" }}>
+                                  +{d.estimated_dps_gain_pct.toFixed(0)}% fix gain
+                                </span>
+                              )}
+                            </div>
+                            <p style={{ margin: 0, fontSize: "0.78rem", color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                              {d.detail || d.explanation || d.recommendation || ""}
+                            </p>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Matched Mods & Arcanes Pills + Forma Count */}
+                <div>
+                  <div className="kpi-label" style={{ marginBottom: "0.4rem" }}>
+                    Extracted Loadout Components
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "0.35rem" }}>
+                    <span className="tag tag-gold mono">
+                      {communityResult.forma_count ?? 0} Forma
+                    </span>
+                    {ext?.aura_or_stance && (
+                      <span className="tag tag-jade">Aura/Stance: {ext.aura_or_stance}</span>
+                    )}
+                    {ext?.exilus_mod && (
+                      <span className="tag">Exilus: {ext.exilus_mod}</span>
+                    )}
+                    {(ext?.matched_mods ?? []).map((m, i) => (
+                      <span key={`cmod-${i}-${m}`} className="tag">
+                        {m}
+                      </span>
+                    ))}
+                    {(ext?.matched_arcanes ?? []).map((a, i) => (
+                      <span key={`carc-${i}-${a}`} className="tag tag-gold">
+                        Arcane: {a}
+                      </span>
+                    ))}
+                    {ext && ext.matched_shards_count > 0 && (
+                      <span className="tag" style={COMMUNITY_BADGE_STYLE}>
+                        {ext.matched_shards_count} Archon Shard{ext.matched_shards_count === 1 ? "" : "s"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.55rem", paddingTop: "0.25rem" }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => communityDialogRef.current?.close()}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={handleSaveCommunityResultAsConfig}
+                    style={{
+                      color: "var(--jade)",
+                      background: "var(--jade-soft)",
+                      borderColor: "rgba(74, 184, 161, 0.5)",
+                    }}
+                  >
+                    Save as Config Tab in Arsenal
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </dialog>
     </section>

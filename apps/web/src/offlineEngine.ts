@@ -6,6 +6,7 @@
  */
 
 import { handleMasterOfflineGet, handleMasterOfflinePost } from "./masterOffline";
+import { isOnlineAllowed } from "./networkMode";
 import { loadLocalInventory, mergeImportedInventory, saveLocalInventory } from "./profileStore";
 
 export interface CompactPackItem {
@@ -2542,7 +2543,7 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 2500): Promise<unkn
 
 async function getWorldStateOfflineAware(online = true) {
   const isBrowserOnline = typeof navigator === "undefined" ? false : navigator.onLine;
-  if (online && isBrowserOnline) {
+  if (online && isOnlineAllowed() && isBrowserOnline) {
     const endpoints = {
       cetusCycle: "https://api.warframestat.us/pc/cetusCycle",
       cambionCycle: "https://api.warframestat.us/pc/cambionCycle",
@@ -2589,7 +2590,7 @@ async function getWorldStateOfflineAware(online = true) {
 async function getMarketOfflineAware(slug: string, online = true) {
   const cleanSlug = slug.trim().toLowerCase().replace(/\s+/g, "_");
   const isBrowserOnline = typeof navigator === "undefined" ? false : navigator.onLine;
-  if (online && isBrowserOnline) {
+  if (online && isOnlineAllowed() && isBrowserOnline) {
     try {
       const data = (await fetchJsonWithTimeout(
         `https://api.warframe.market/v2/orders/item/${encodeURIComponent(cleanSlug)}/top`,
@@ -2760,7 +2761,11 @@ function parseUrl(path: string): { pathname: string; params: URLSearchParams } {
 export async function handleOfflineGet(path: string): Promise<unknown> {
   const { pathname, params } = parseUrl(path);
 
-  if (pathname.startsWith("/api/master/")) {
+  if (
+    pathname.startsWith("/api/master/") ||
+    pathname.startsWith("/api/weekly/") ||
+    pathname.startsWith("/api/market/")
+  ) {
     return await handleMasterOfflineGet(pathname, params);
   }
 
@@ -2957,7 +2962,11 @@ export async function handleOfflineGet(path: string): Promise<unknown> {
 export async function handleOfflinePost(path: string, body: unknown): Promise<unknown> {
   const { pathname } = parseUrl(path);
 
-  if (pathname.startsWith("/api/master/")) {
+  if (
+    pathname.startsWith("/api/master/") ||
+    pathname.startsWith("/api/weekly/") ||
+    pathname.startsWith("/api/market/")
+  ) {
     return await handleMasterOfflinePost(pathname, body);
   }
 

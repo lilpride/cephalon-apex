@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { apiGet, apiPost, getRuntimeMode } from "../api";
 import { resolveEntityImage } from "../masterOffline";
+import { isOnlineAllowed } from "../networkMode";
 import { useTennoInventory } from "../profileStore";
 
 export interface ArchimedeaSolverProps {
@@ -420,7 +421,9 @@ export default function ArchimedeaSolver({
     setLiveLoading(true);
     setSolveError("");
     try {
-      const data = await apiGet<LiveArchimedeaResponse>("/api/master/archimedea/live?online=true");
+      const data = await apiGet<LiveArchimedeaResponse>(
+        `/api/master/archimedea/live?online=${isOnlineAllowed() ? "true" : "false"}`
+      );
       setLivePayload(data);
       const applied = applyLiveBlockForMode(data, mode);
 

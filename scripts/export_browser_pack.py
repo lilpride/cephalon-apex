@@ -15,6 +15,7 @@ import gzip
 import json
 import re
 import sqlite3
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,9 +23,14 @@ from typing import Any
 import duckdb
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+ENGINE_PYTHON_DIR = PROJECT_ROOT / "engine" / "python"
+if str(ENGINE_PYTHON_DIR) not in sys.path:
+    sys.path.insert(0, str(ENGINE_PYTHON_DIR))
+
 DB_PATH = PROJECT_ROOT / "data/db/warframe_core.sqlite"
 DUCK_PATH = PROJECT_ROOT / "data/db/warframe_analytics.duckdb"
 MASTER_DB_PATH = PROJECT_ROOT / "data/db/warframe_master.sqlite"
+RAW_DIR = PROJECT_ROOT / "data/raw"
 WFCD_DIR = PROJECT_ROOT / "data/raw/wfcd"
 
 OUT_JSON = PROJECT_ROOT / "apps/web/public/packs/wf-browser-pack.json"
@@ -602,6 +608,7 @@ def build_master_pack(latest_patch_fallback: str = "2026.12") -> dict[str, Any] 
 
     builds: list[dict[str, Any]] = []
     curated_count = 0
+    community_count = 0
     math_baseline_count = 0
     stale_count = 0
     latest_patch = latest_patch_fallback
@@ -621,7 +628,9 @@ def build_master_pack(latest_patch_fallback: str = "2026.12") -> dict[str, Any] 
             str(r["last_verified_patch"] or patch_ver) if has_last_verified else patch_ver
         )
 
-        if origin != "math_baseline":
+        if origin == "community_meta":
+            community_count += 1
+        elif origin != "math_baseline":
             curated_count += 1
         else:
             math_baseline_count += 1
@@ -678,6 +687,15 @@ def build_master_pack(latest_patch_fallback: str = "2026.12") -> dict[str, Any] 
 
     conn.close()
 
+    # 10. Compact Warframe.Market Platinum Price Index (Warframes, Weapons, Mods, Arcanes)
+    prices = _build_price_index()
+    live_priced_count = sum(
+        1 for entry in prices.values() if entry.get("src") in ("wfm_live", "wfm_snapshot")
+    )
+
+    # 11. Deterministic Offline Weekly Rotation Anchor Tables
+    weekly_anchor = _build_weekly_anchor()
+
     master_pack: dict[str, Any] = {
         "pack_format": "cephalon-apex-master-pack-v1",
         "generated_utc": datetime.now(UTC).isoformat(),
@@ -693,10 +711,15 @@ def build_master_pack(latest_patch_fallback: str = "2026.12") -> dict[str, Any] 
             "archimedea_modifiers": len(archimedea_modifiers),
             "showcase_builds": len(builds),
             "curated_count": curated_count,
+            "community_count": community_count,
             "math_baseline_count": math_baseline_count,
             "stale_count": stale_count,
+            "priced_entities": len(prices),
+            "live_priced_count": live_priced_count,
         },
         "images": images,
+        "prices": prices,
+        "weekly_anchor": weekly_anchor,
         "warframes": warframes,
         "weapons": weapons,
         "shards": shards,
@@ -711,6 +734,135 @@ def build_master_pack(latest_patch_fallback: str = "2026.12") -> dict[str, Any] 
     OUT_MASTER_JSON.parent.mkdir(parents=True, exist_ok=True)
     OUT_MASTER_JSON.write_text(json.dumps(master_pack, separators=(",", ":")), encoding="utf-8")
     return master_pack
+
+
+def _build_price_index() -> dict[str, dict[str, Any]]:
+    """Build compact platinum price index using wf_helper.intel.market_pricing."""
+    try:
+        from wf_helper.intel.market_pricing import build_compact_price_index
+
+        return build_compact_price_index(
+            master_db_path=MASTER_DB_PATH,
+            cache_dir=RAW_DIR,
+            online=False,
+        )
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _build_weekly_anchor() -> dict[str, Any]:
+    """Build deterministic offline weekly rotation anchor tables.
+
+    Imports directly from `wf_helper.intel.weekly_rotations` when present, falling back
+    to embedded canonical constants so pack export works cleanly in any build environment.
+    """
+    try:
+        from wf_helper.intel import weekly_rotations as wr
+
+        anchor_monday = (
+            wr.WEEK_ANCHOR_UTC.strftime("%Y-%m-%dT%H:%M:%SZ")
+            if hasattr(wr, "WEEK_ANCHOR_UTC")
+            else "2026-12-14T00:00:00Z"
+        )
+        baro_anchor = (
+            wr.BARO_ANCHOR_ARRIVAL_UTC.strftime("%Y-%m-%dT%H:%M:%SZ")
+            if hasattr(wr, "BARO_ANCHOR_ARRIVAL_UTC")
+            else "2026-12-25T14:00:00Z"
+        )
+        baro_relays = list(getattr(wr, "BARO_RELAYS", ("Kronia Relay (Saturn)",)))
+        return {
+            "anchor_monday_utc": anchor_monday,
+            "baro_anchor_arrival_utc": baro_anchor,
+            "baro_anchor_relay": baro_relays[0] if baro_relays else "Kronia Relay (Saturn)",
+            "baro_relays": baro_relays,
+            "anchor_indices": {
+                "normal_circuit": int(getattr(wr, "NORMAL_CIRCUIT_ANCHOR_INDEX", 2)),
+                "sp_circuit": int(getattr(wr, "SP_CIRCUIT_ANCHOR_INDEX", 6)),
+                "archon_hunt": int(getattr(wr, "ARCHON_HUNT_ANCHOR_INDEX", 0)),
+                "teshin": int(getattr(wr, "TESHIN_ANCHOR_INDEX", 5)),
+            },
+            "circuit_normal_11w": list(getattr(wr, "NORMAL_CIRCUIT_SCHEDULE", ())),
+            "circuit_sp_incarnon_8w": list(getattr(wr, "SP_CIRCUIT_SCHEDULE", ())),
+            "archon_hunt_3w": list(getattr(wr, "ARCHON_HUNT_SCHEDULE", ())),
+            "teshin_rotation_8w": list(getattr(wr, "TESHIN_ROTATION_SCHEDULE", ())),
+            "teshin_weekly_capped_items": list(getattr(wr, "TESHIN_WEEKLY_SHOP_BASE", ())),
+            "weekly_vendors": list(getattr(wr, "OTHER_WEEKLY_VENDORS", ())),
+            "weekly_archon_shard_checklist": list(
+                getattr(wr, "WEEKLY_ARCHON_SHARD_CHECKLIST", ())
+            ),
+        }
+    except Exception:  # noqa: BLE001
+        return {
+            "anchor_monday_utc": "2026-12-14T00:00:00Z",
+            "baro_anchor_arrival_utc": "2026-12-25T14:00:00Z",
+            "baro_anchor_relay": "Kronia Relay (Saturn)",
+            "baro_relays": [
+                "Kronia Relay (Saturn)",
+                "Orcus Relay (Pluto)",
+                "Larunda Relay (Mercury)",
+                "Strata Relay (Earth)",
+            ],
+            "anchor_indices": {
+                "normal_circuit": 2,
+                "sp_circuit": 6,
+                "archon_hunt": 0,
+                "teshin": 5,
+            },
+            "circuit_normal_11w": [
+                {"week_number": 1, "warframes": ["Excalibur", "Trinity", "Ember"]},
+                {"week_number": 2, "warframes": ["Loki", "Mag", "Rhino"]},
+                {"week_number": 3, "warframes": ["Ash", "Frost", "Nyx"]},
+                {"week_number": 4, "warframes": ["Saryn", "Vauban", "Nova"]},
+                {"week_number": 5, "warframes": ["Nekros", "Valkyr", "Oberon"]},
+                {"week_number": 6, "warframes": ["Hydroid", "Mirage", "Limbo"]},
+                {"week_number": 7, "warframes": ["Mesa", "Chroma", "Atlas"]},
+                {"week_number": 8, "warframes": ["Ivara", "Inaros", "Titania"]},
+                {"week_number": 9, "warframes": ["Nidus", "Octavia", "Harrow"]},
+                {"week_number": 10, "warframes": ["Gara", "Khora", "Revenant"]},
+                {"week_number": 11, "warframes": ["Garuda", "Baruuk", "Hildryn"]},
+            ],
+            "circuit_sp_incarnon_8w": [
+                {"week_letter": "A", "weapons": ["Braton", "Lato", "Skana", "Paris", "Kunai"]},
+                {"week_letter": "B", "weapons": ["Boar", "Gammacor", "Angstrum", "Gorgon", "Anku"]},
+                {"week_letter": "C", "weapons": ["Bo", "Latron", "Furis", "Furax", "Strun"]},
+                {"week_letter": "D", "weapons": ["Lex", "Magistar", "Boltor", "Bronco", "Ceramic Dagger"]},
+                {"week_letter": "E", "weapons": ["Torid", "Dual Toxocyst", "Dual Ichor", "Miter", "Atomos"]},
+                {"week_letter": "F", "weapons": ["Ack & Brunt", "Soma", "Vasto", "Nami Solo", "Burston"]},
+                {"week_letter": "G", "weapons": ["Zylok", "Sibear", "Dread", "Despair", "Hate"]},
+                {"week_letter": "H", "weapons": ["Dera", "Sybaris", "Cestra", "Sicarus", "Okina"]},
+            ],
+            "archon_hunt_3w": [
+                {"boss": "Archon Boreal", "shard": "Azure Archon Shard", "shard_color": "Azure"},
+                {"boss": "Archon Amar", "shard": "Crimson Archon Shard", "shard_color": "Crimson"},
+                {"boss": "Archon Nira", "shard": "Amber Archon Shard", "shard_color": "Amber"},
+            ],
+            "teshin_rotation_8w": [
+                {"index": 0, "name": "Umbra Forma Blueprint", "cost_se": 150, "tier": "S+"},
+                {"index": 1, "name": "50,000 Kuva", "cost_se": 55, "tier": "A"},
+                {"index": 2, "name": "Kitgun Riven Mod", "cost_se": 75, "tier": "B"},
+                {"index": 3, "name": "3x Forma Bundle", "cost_se": 75, "tier": "S"},
+                {"index": 4, "name": "Zaw Riven Mod", "cost_se": 75, "tier": "B"},
+                {"index": 5, "name": "30,000 Endo", "cost_se": 150, "tier": "A"},
+                {"index": 6, "name": "Rifle Riven Mod", "cost_se": 75, "tier": "A+"},
+                {"index": 7, "name": "Shotgun Riven Mod", "cost_se": 75, "tier": "A"},
+            ],
+            "teshin_weekly_capped_items": [
+                {"id": "riven_cipher", "name": "Veiled Riven Cipher", "unit_cost": 20, "max_qty": 1},
+                {"id": "kuva_10k", "name": "10,000 Kuva", "unit_cost": 15, "max_qty": 25},
+                {"id": "relic_pack", "name": "Relic Pack (3x Relics)", "unit_cost": 15, "max_qty": 25},
+            ],
+            "weekly_vendors": [
+                {"id": "iron_wake_palladino", "vendor": "Iron Wake (Palladino)", "currency": "Riven Slivers"},
+                {"id": "bird_3_sanctum", "vendor": "Bird 3 (Sanctum Anatomica)", "currency": "Cavia Standing"},
+                {"id": "acrithis_duviri", "vendor": "Acrithis (Duviri)", "currency": "Pathos Clamps"},
+                {"id": "chipper_kahl", "vendor": "Chipper (Kahl's Garrison)", "currency": "Stock"},
+                {"id": "hex_1999_calendar", "vendor": "1999 Hex Calendar", "currency": "Weekly Tasks"},
+                {"id": "netracells_archimedea", "vendor": "Netracells + EDA/ETA", "currency": "Search Pulses"},
+            ],
+        }
+
+
+build_master_browser_pack = build_master_pack
 
 
 def main() -> None:
@@ -732,7 +884,9 @@ def main() -> None:
             f"({len(raw_bytes) / 1024 / 1024:.2f} MB raw / {len(gz_bytes) / 1024:.1f} KB gzip) | "
             f"warframes={s['warframes']}, weapons={s['weapons']}, mods={s['mods']}, "
             f"arcanes={s['arcanes']}, builds={s['showcase_builds']} "
-            f"(curated={s['curated_count']}, math={s['math_baseline_count']}, stale={s['stale_count']}), "
+            f"(curated={s['curated_count']}, community={s['community_count']}, "
+            f"math={s['math_baseline_count']}, stale={s['stale_count']}), "
+            f"prices={s['priced_entities']} (live={s['live_priced_count']}), "
             f"images={len(master_pack['images'])}"
         )
     else:

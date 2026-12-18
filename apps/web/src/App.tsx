@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiGet, getRuntimeMode, type RuntimeMode } from "./api";
 import AlecaImportWizard from "./components/AlecaImportWizard";
-import ArchimedeaSolver from "./components/ArchimedeaSolver";
 import CodexTutor from "./components/CodexTutor";
 import FarmingHub from "./components/FarmingHub";
 import IntelHub from "./components/IntelHub";
@@ -10,13 +9,15 @@ import ModdingLab from "./components/ModdingLab";
 import PacksManager from "./components/PacksManager";
 import ShardComparator from "./components/ShardComparator";
 import ShowcaseHub from "./components/ShowcaseHub";
+import WeeklyHub from "./components/WeeklyHub";
 import { getMasterPack } from "./masterOffline";
+import { useNetworkMode } from "./networkMode";
 import { useTennoInventory } from "./profileStore";
 
 type SectionId =
   | "showcase"
   | "shards"
-  | "archimedea"
+  | "weekly"
   | "modding"
   | "mastery"
   | "farming"
@@ -25,9 +26,9 @@ type SectionId =
   | "packs";
 
 const NAV_ITEMS: { id: SectionId; label: string; tag: string }[] = [
-  { id: "showcase", label: "Overframe Showcase", tag: "2.8K" },
+  { id: "showcase", label: "Overframe Showcase", tag: "2.9K" },
   { id: "shards", label: "5-Shard Comparator", tag: "SHARD" },
-  { id: "archimedea", label: "EDA / ETA Solver", tag: "WEEKLY" },
+  { id: "weekly", label: "Weekly Hub & EDA/ETA", tag: "WEEKLY" },
   { id: "modding", label: "Modding & WASM Lab", tag: "DPS" },
   { id: "mastery", label: "MR → LR4–6 Planner", tag: "XP" },
   { id: "farming", label: "Farming & Syndicates", tag: "EV" },
@@ -45,6 +46,7 @@ export default function App() {
   const [jumpBuildId, setJumpBuildId] = useState<string | null>(null);
 
   const { inventory, ownedCount } = useTennoInventory();
+  const { isOnline, toggle: toggleNetworkMode } = useNetworkMode();
 
   function loadHealth() {
     getMasterPack().catch(() => {});
@@ -94,9 +96,42 @@ export default function App() {
           ))}
         </nav>
 
-        <div className="status-box" style={{ marginTop: "0.4rem" }}>
-          <div className="finding-head" style={{ marginBottom: "0.4rem" }}>
-            <strong style={{ color: "var(--text-primary)", fontSize: "0.8rem" }}>
+        <div className="status-box" style={{ marginTop: "0.25rem" }}>
+          <div className="finding-head" style={{ marginBottom: "0.35rem" }}>
+            <strong style={{ color: "var(--text-primary)", fontSize: "0.78rem" }}>
+              Network Mode
+            </strong>
+            <span className={isOnline ? "tag tag-jade" : "tag tag-gold"}>
+              {isOnline ? "ONLINE" : "OFFLINE"}
+            </span>
+          </div>
+          <button
+            id="btn-network-toggle"
+            type="button"
+            role="switch"
+            aria-checked={isOnline}
+            className="btn btn-secondary"
+            style={{
+              width: "100%",
+              padding: "0.38rem 0.55rem",
+              fontSize: "0.74rem",
+              borderColor: isOnline ? "rgba(74, 184, 161, 0.45)" : "var(--border-strong)",
+              color: isOnline ? "var(--jade)" : "var(--gold)",
+            }}
+            onClick={toggleNetworkMode}
+            title={
+              isOnline
+                ? "Online Sync enabled (live WorldState, Baro, warframe.market prices). Click to switch to 100% air-gapped Offline Mode."
+                : "100% Air-Gapped Offline Mode (zero external requests). Click to enable live Online Sync."
+            }
+          >
+            {isOnline ? "● Online Sync Active — Switch Offline" : "○ Air-Gapped Offline — Switch Online"}
+          </button>
+        </div>
+
+        <div className="status-box" style={{ marginTop: "0.25rem" }}>
+          <div className="finding-head" style={{ marginBottom: "0.35rem" }}>
+            <strong style={{ color: "var(--text-primary)", fontSize: "0.78rem" }}>
               {inventory.ign || "Tenno Profile"}
             </strong>
             <span className={ownedCount > 0 ? "tag tag-jade" : "tag"}>
@@ -107,36 +142,27 @@ export default function App() {
             id="btn-sidebar-import-aleca"
             type="button"
             className="btn"
-            style={{ width: "100%", padding: "0.45rem 0.6rem", fontSize: "0.78rem" }}
+            style={{ width: "100%", padding: "0.4rem 0.55rem", fontSize: "0.75rem" }}
             onClick={() => setImportWizardOpen(true)}
           >
             Import AlecaFrame / Gear
           </button>
         </div>
 
-        <div className="status-box" aria-live="polite">
-          <div>
-            Runtime Mode:{" "}
-            <span
-              className={isDaemon ? "status-ok" : "tag tag-gold"}
-              style={{ display: "inline-block", marginTop: "0.2rem" }}
-            >
-              {isDaemon ? "PC DAEMON" : "OFFLINE PWA (NO SERVER)"}
-            </span>
-          </div>
-          <div style={{ marginTop: "0.45rem" }}>
-            Engine Status:{" "}
-            <span className={health?.offline_ready ? "status-ok" : "tag-warn"}>
-              {health?.offline_ready ? "OFFLINE READY" : "LOADING PACK"}
+        <div className="status-box" aria-live="polite" style={{ marginTop: "0.25rem" }}>
+          <div className="status-row" style={{ marginTop: 0 }}>
+            <span>Runtime</span>
+            <span className={isDaemon ? "status-ok" : "tag-gold"}>
+              {isDaemon ? "PC DAEMON" : "OFFLINE PWA"}
             </span>
           </div>
           {masterSummary?.counts && (
             <>
               <div className="status-row">
-                <span>Builds (Curated)</span>
+                <span>Builds (Meta+YT)</span>
                 <span>
-                  {masterSummary.counts.showcase_builds?.toLocaleString() ?? "2,895"} (
-                  {masterSummary.curated_builds_count ?? 75})
+                  {masterSummary.counts.showcase_builds?.toLocaleString() ?? "2,931"} (
+                  {(masterSummary.curated_builds_count ?? 75) + (masterSummary.community_builds_count ?? 36)})
                 </span>
               </div>
               <div className="status-row">
@@ -168,8 +194,8 @@ export default function App() {
           />
         )}
         {section === "shards" && <ShardComparator />}
-        {section === "archimedea" && (
-          <ArchimedeaSolver
+        {section === "weekly" && (
+          <WeeklyHub
             onOpenImportWizard={() => setImportWizardOpen(true)}
             onInspectBuild={handleInspectBuild}
           />
