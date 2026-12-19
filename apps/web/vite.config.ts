@@ -10,7 +10,7 @@ export default defineConfig({
       registerType: "autoUpdate",
       workbox: {
         maximumFileSizeToCacheInBytes: 16 * 1024 * 1024,
-        globPatterns: ["**/*.{js,css,html,wasm,svg,png,json}"],
+        globPatterns: ["**/*.{js,css,html,wasm,svg,png,webp,pdf,json}"],
         runtimeCaching: [
           {
             urlPattern: /^https:\/\/cdn\.warframestat\.us\/img\/.*/i,
