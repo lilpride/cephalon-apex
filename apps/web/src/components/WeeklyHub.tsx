@@ -3,6 +3,7 @@ import type { KeyboardEvent } from "react";
 import { apiGet, apiPost } from "../api";
 import { useNetworkMode } from "../networkMode";
 import { useTennoInventory } from "../profileStore";
+import { loadSyncedSeTarget, saveSyncedSeTarget } from "../seTargetStore";
 import ArchimedeaSolver from "./ArchimedeaSolver";
 
 export interface WeeklyHubProps {
@@ -453,7 +454,7 @@ export default function WeeklyHub({ onOpenImportWizard, onInspectBuild }: Weekly
   const [checksStore, setChecksStore] = useState<WeeklyChecksMap>(() => loadWeeklyChecksStore());
 
   // Steel Essence Weekly Budget Calculator state
-  const [currentSe, setCurrentSe] = useState<number>(200);
+  const [currentSe, setCurrentSe] = useState<number>(() => loadSyncedSeTarget().currentSe);
   const [incursionsPerWeek, setIncursionsPerWeek] = useState<number>(14);
   const [shopSelections, setShopSelections] = useState<Record<string, ShopSelectionState>>({});
   const [serverBudget, setServerBudget] = useState<SteelEssenceBudgetResponse | null>(null);
@@ -776,6 +777,24 @@ export default function WeeklyHub({ onOpenImportWizard, onInspectBuild }: Weekly
     () => effectiveBudget.itemized.filter((row) => row.qty > 0 && row.subtotal_se > 0),
     [effectiveBudget]
   );
+
+  // Two-way sync of Weekly SE Target & Current SE to DailyRoutineHub
+  useEffect(() => {
+    const featured = dashboard?.teshin_honors?.featured_item;
+    saveSyncedSeTarget({
+      weeklySeTarget: effectiveBudget.total_se_cost,
+      currentSe: effectiveBudget.current_se,
+      featuredRewardName: featured?.name || "Weekly Featured Reward",
+      featuredRewardCost: featured?.cost_se ?? 150,
+      allWeeklyCapMaxCost: effectiveBudget.all_weekly_cap_max_cost || 920,
+    });
+  }, [
+    effectiveBudget.total_se_cost,
+    effectiveBudget.current_se,
+    effectiveBudget.all_weekly_cap_max_cost,
+    dashboard?.teshin_honors?.featured_item?.name,
+    dashboard?.teshin_honors?.featured_item?.cost_se,
+  ]);
 
   // Sync status label for header strip
   const syncModeBadge = useMemo(() => {

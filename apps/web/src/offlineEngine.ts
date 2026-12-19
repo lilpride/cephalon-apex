@@ -2764,7 +2764,8 @@ export async function handleOfflineGet(path: string): Promise<unknown> {
   if (
     pathname.startsWith("/api/master/") ||
     pathname.startsWith("/api/weekly/") ||
-    pathname.startsWith("/api/market/")
+    pathname.startsWith("/api/market/") ||
+    pathname.startsWith("/api/daily/")
   ) {
     return await handleMasterOfflineGet(pathname, params);
   }
@@ -2965,7 +2966,8 @@ export async function handleOfflinePost(path: string, body: unknown): Promise<un
   if (
     pathname.startsWith("/api/master/") ||
     pathname.startsWith("/api/weekly/") ||
-    pathname.startsWith("/api/market/")
+    pathname.startsWith("/api/market/") ||
+    pathname.startsWith("/api/daily/")
   ) {
     return await handleMasterOfflinePost(pathname, body);
   }

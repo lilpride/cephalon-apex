@@ -269,6 +269,68 @@ export interface WeeklyAnchorData {
   weekly_archon_shard_checklist: WeeklyShardChecklistItem[];
 }
 
+export interface DailyCyclePhaseConfig {
+  state: string;
+  duration_seconds: number;
+}
+
+export interface DailyCycleAnchorConfig {
+  name: string;
+  hub: string;
+  endpoint: string;
+  anchor_utc: string;
+  total_seconds: number;
+  phase_a: DailyCyclePhaseConfig;
+  phase_b: DailyCyclePhaseConfig;
+  prime_state: string;
+  prime_reason: string;
+}
+
+export interface DailySyndicateCatalogEntry {
+  id: string;
+  name: string;
+  hub: string;
+  cap_type: "syndicate" | "focus" | string;
+  token_bankable: boolean;
+  fast_method_min: number;
+  token_turnin_min: number;
+  stacks_with: string[];
+  fastest_tip: string;
+  default_mode: string;
+}
+
+export interface DailyTokenDef {
+  label: string;
+  standing: number;
+}
+
+export interface DailyTokenFactionConfig {
+  name: string;
+  hub: string;
+  binge_tip: string;
+  tokens: Record<string, DailyTokenDef>;
+}
+
+export interface DailyWeeklySpreadEntry {
+  day: string;
+  short_day: string;
+  weekday_index: number;
+  open_world_focus: string;
+  resource_activity: string;
+  leveling_focus: string;
+  weekly_milestone_slice: string;
+  est_extra_minutes: number;
+  notes: string;
+}
+
+export interface DailyGuidesPackData {
+  cycle_anchors: Record<string, DailyCycleAnchorConfig>;
+  syndicate_catalog: DailySyndicateCatalogEntry[];
+  token_standing_values: Record<string, DailyTokenFactionConfig>;
+  open_world_field_guides: Record<string, unknown>;
+  weekly_even_spread: DailyWeeklySpreadEntry[];
+}
+
 export interface MasterBrowserPack {
   pack_format: string;
   generated_utc: string;
@@ -277,6 +339,7 @@ export interface MasterBrowserPack {
   images: Record<string, string>;
   prices?: Record<string, CompactPriceEntry>;
   weekly_anchor?: WeeklyAnchorData;
+  daily_guides?: DailyGuidesPackData;
   warframes: CompactMasterWarframe[];
   weapons: CompactMasterWeapon[];
   shards: CompactMasterShard[];
@@ -294,6 +357,7 @@ export interface MasterBrowserPack {
 
 const STORAGE_ARCH_LIVE = "cephalon_apex_arch_live_v1";
 const STORAGE_WEEKLY_LIVE = "cephalon_apex_weekly_live_v1";
+const STORAGE_OW_CYCLES = "cephalon_apex_ow_cycles_v1";
 const WF_CDN_IMG_BASE = "https://cdn.warframestat.us/img/";
 
 let cachedMasterPack: MasterBrowserPack | null = null;
@@ -6101,7 +6165,789 @@ async function evaluateCommunityBuildOffline(
 }
 
 // ---------------------------------------------------------------------------
-// Unified `/api/master/*`, `/api/weekly/*`, `/api/market/*` Offline Router
+// Daily Routine Planner, Open-World Cycle Clocks & Token Bank Runway (mirrors daily_routine.py)
+// ---------------------------------------------------------------------------
+
+const DEFAULT_DAILY_CYCLE_ANCHORS: Record<string, DailyCycleAnchorConfig> = {
+  cetus: {
+    name: "Plains of Eidolon",
+    hub: "Cetus (Earth)",
+    endpoint: "cetusCycle",
+    anchor_utc: "2026-12-18T23:02:00Z",
+    total_seconds: 9000,
+    phase_a: { state: "day", duration_seconds: 6000 },
+    phase_b: { state: "night", duration_seconds: 3000 },
+    prime_state: "night",
+    prime_reason: "Eidolons, Glappid/Norg/Cuthol rare fish, and Vasca Kavat conservation",
+  },
+  vallis: {
+    name: "Orb Vallis",
+    hub: "Fortuna (Venus)",
+    endpoint: "vallisCycle",
+    anchor_utc: "2026-12-18T23:53:00Z",
+    total_seconds: 1600,
+    phase_a: { state: "cold", duration_seconds: 1200 },
+    phase_b: { state: "warm", duration_seconds: 400 },
+    prime_state: "warm",
+    prime_reason: "Short 6m40s Warm window for rare Charamote, Synathid, and Tromyzon fish",
+  },
+  cambion: {
+    name: "Cambion Drift",
+    hub: "Necralisk (Deimos)",
+    endpoint: "cambionCycle",
+    anchor_utc: "2026-12-18T23:02:00Z",
+    total_seconds: 9000,
+    phase_a: { state: "fass", duration_seconds: 6000 },
+    phase_b: { state: "vome", duration_seconds: 3000 },
+    prime_state: "vome",
+    prime_reason: "Vome Residue collection and Vome-exclusive Flagellocanth/Lobotriscid fish",
+  },
+};
+
+const DAILY_SE_MODE_DEFAULTS: Record<string, number> = {
+  essentials: 170,
+  full_weekly: 920,
+};
+
+const VALID_DAILY_SYNDICATE_MODES = new Set(["active", "token_banked", "maxed_skip"]);
+
+export interface OpenWorldCycleState {
+  cycle_key: string;
+  name: string;
+  hub: string;
+  state: string;
+  is_prime_window: boolean;
+  prime_state: string;
+  prime_reason: string;
+  seconds_left: number;
+  time_left_str: string;
+  next_state: string;
+  expiry_utc: string;
+  source: string;
+}
+
+export interface OpenWorldCyclesPayload {
+  mode: string;
+  fetched_utc: string;
+  cetus: OpenWorldCycleState;
+  vallis: OpenWorldCycleState;
+  cambion: OpenWorldCycleState;
+}
+
+export interface DailyPlanRequestPayload {
+  hours_available?: number;
+  mr?: number;
+  has_resource_booster?: boolean;
+  has_affinity_booster?: boolean;
+  se_mode?: string;
+  weekly_se_target?: number;
+  syndicate_modes?: Record<string, string>;
+  day_of_week?: string | null;
+  online?: boolean;
+}
+
+export interface TokenBankRequestPayload {
+  mr?: number;
+  bank?: Record<string, number>;
+}
+
+function formatCycleDuration(seconds: number): string {
+  const secs = Math.max(0, Math.trunc(seconds));
+  const hours = Math.floor(secs / 3600);
+  const rem = secs % 3600;
+  const minutes = Math.floor(rem / 60);
+  const sec = rem % 60;
+  if (hours > 0) return `${hours}h ${minutes}m ${sec}s`;
+  if (minutes > 0) return `${minutes}m ${sec}s`;
+  return `${sec}s`;
+}
+
+function dailySyndicateCap(mr: number): number {
+  return 16_000 + 500 * Math.max(0, Math.trunc(mr));
+}
+
+function dailyFocusCap(mr: number): number {
+  return 250_000 + 5_000 * Math.max(0, Math.trunc(mr));
+}
+
+function getDailyCycleAnchors(pack: MasterBrowserPack): Record<string, DailyCycleAnchorConfig> {
+  const fromPack = pack.daily_guides?.cycle_anchors;
+  if (fromPack && fromPack.cetus && fromPack.vallis && fromPack.cambion) {
+    return fromPack;
+  }
+  return DEFAULT_DAILY_CYCLE_ANCHORS;
+}
+
+function computeDeterministicCycle(
+  cycleKey: "cetus" | "vallis" | "cambion",
+  cfg: DailyCycleAnchorConfig,
+  nowMs: number
+): OpenWorldCycleState {
+  const anchorMs = parseIsoUtcMs(cfg.anchor_utc) ?? nowMs;
+  const total = Math.max(1, Math.trunc(Number(cfg.total_seconds) || 9000));
+  const durA = Math.trunc(Number(cfg.phase_a?.duration_seconds) || 6000);
+
+  const elapsedSec = (nowMs - anchorMs) / 1000;
+  const pos = posMod(elapsedSec, total);
+
+  let state: string;
+  let nextState: string;
+  let secondsLeft: number;
+  if (pos < durA) {
+    state = String(cfg.phase_a.state);
+    nextState = String(cfg.phase_b.state);
+    secondsLeft = Math.max(1, Math.ceil(durA - pos));
+  } else {
+    state = String(cfg.phase_b.state);
+    nextState = String(cfg.phase_a.state);
+    secondsLeft = Math.max(1, Math.ceil(total - pos));
+  }
+
+  const expiryMs = nowMs + secondsLeft * 1000;
+  const primeState = String(cfg.prime_state);
+  return {
+    cycle_key: cycleKey,
+    name: cfg.name,
+    hub: cfg.hub,
+    state,
+    is_prime_window: state === primeState,
+    prime_state: primeState,
+    prime_reason: cfg.prime_reason,
+    seconds_left: secondsLeft,
+    time_left_str: formatCycleDuration(secondsLeft),
+    next_state: nextState,
+    expiry_utc: isoZ(expiryMs),
+    source: "deterministic",
+  };
+}
+
+function overlayLiveCycle(
+  base: OpenWorldCycleState,
+  cfg: DailyCycleAnchorConfig,
+  payload: Record<string, unknown>,
+  nowMs: number,
+  sourceLabel: string
+): OpenWorldCycleState {
+  const cycleKey = base.cycle_key;
+  let rawState = String(payload.state ?? "").trim().toLowerCase();
+  if (!rawState) {
+    if (cycleKey === "cetus" && "isDay" in payload) {
+      rawState = payload.isDay ? "day" : "night";
+    } else if (cycleKey === "vallis" && "isWarm" in payload) {
+      rawState = payload.isWarm ? "warm" : "cold";
+    } else if (cycleKey === "cambion" && "active" in payload) {
+      rawState = String(payload.active ?? "").trim().toLowerCase();
+    }
+  }
+
+  const phaseAState = String(cfg.phase_a.state);
+  const phaseBState = String(cfg.phase_b.state);
+  if (rawState !== phaseAState && rawState !== phaseBState) {
+    return base;
+  }
+
+  const expiryMs = parseIsoUtcMs(payload.expiry);
+  if (expiryMs === null) {
+    return base;
+  }
+
+  const secondsLeft = Math.floor((expiryMs - nowMs) / 1000);
+  if (secondsLeft <= 0) {
+    return base;
+  }
+
+  const nextState = rawState === phaseAState ? phaseBState : phaseAState;
+  const rawTimeLeft = String(payload.timeLeft ?? "").trim();
+  const timeLeftStr = rawTimeLeft || formatCycleDuration(secondsLeft);
+  const primeState = String(cfg.prime_state);
+
+  return {
+    ...base,
+    state: rawState,
+    is_prime_window: rawState === primeState,
+    seconds_left: secondsLeft,
+    time_left_str: timeLeftStr,
+    next_state: nextState,
+    expiry_utc: isoZ(expiryMs),
+    source: sourceLabel,
+  };
+}
+
+async function getOpenWorldCyclesOffline(pack: MasterBrowserPack, online: boolean): Promise<OpenWorldCyclesPayload> {
+  const nowMs = Date.now();
+  const anchors = getDailyCycleAnchors(pack);
+  const keys = ["cetus", "vallis", "cambion"] as const;
+
+  const cycles: Record<"cetus" | "vallis" | "cambion", OpenWorldCycleState> = {
+    cetus: computeDeterministicCycle("cetus", anchors.cetus, nowMs),
+    vallis: computeDeterministicCycle("vallis", anchors.vallis, nowMs),
+    cambion: computeDeterministicCycle("cambion", anchors.cambion, nowMs),
+  };
+
+  const effectiveOnline = online && isOnlineAllowed() && typeof fetch !== "undefined";
+  if (!effectiveOnline) {
+    return {
+      mode: "offline_deterministic",
+      fetched_utc: isoZ(nowMs),
+      cetus: cycles.cetus,
+      vallis: cycles.vallis,
+      cambion: cycles.cambion,
+    };
+  }
+
+  const livePayloads: Record<string, Record<string, unknown>> = {};
+  let anyLive = false;
+
+  const settled = await Promise.allSettled(
+    keys.map((k) => fetchJsonAbortable(`https://api.warframestat.us/pc/${anchors[k].endpoint}`, 4000))
+  );
+
+  settled.forEach((res, idx) => {
+    const key = keys[idx];
+    if (res.status === "fulfilled" && res.value && typeof res.value === "object" && !Array.isArray(res.value)) {
+      const data = res.value as Record<string, unknown>;
+      livePayloads[key] = data;
+      cycles[key] = overlayLiveCycle(cycles[key], anchors[key], data, nowMs, "live");
+      if (cycles[key].source === "live") {
+        anyLive = true;
+      }
+    }
+  });
+
+  if (Object.keys(livePayloads).length > 0) {
+    safeStorageSet(
+      STORAGE_OW_CYCLES,
+      JSON.stringify({
+        fetched_utc: isoZ(nowMs),
+        cycles: livePayloads,
+      })
+    );
+  } else {
+    const cachedRaw = safeStorageGet(STORAGE_OW_CYCLES);
+    if (cachedRaw) {
+      try {
+        const cached = JSON.parse(cachedRaw) as { cycles?: Record<string, unknown> };
+        const cachedCycles = cached && typeof cached === "object" ? cached.cycles : null;
+        if (cachedCycles && typeof cachedCycles === "object") {
+          for (const key of keys) {
+            const entry = cachedCycles[key];
+            if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+              cycles[key] = overlayLiveCycle(
+                cycles[key],
+                anchors[key],
+                entry as Record<string, unknown>,
+                nowMs,
+                "cached"
+              );
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed cache
+      }
+    }
+  }
+
+  return {
+    mode: anyLive ? "live_overlay" : "deterministic_fallback",
+    fetched_utc: isoZ(nowMs),
+    cetus: cycles.cetus,
+    vallis: cycles.vallis,
+    cambion: cycles.cambion,
+  };
+}
+
+async function getDailyGuidesOffline(pack: MasterBrowserPack, online: boolean): Promise<Record<string, unknown>> {
+  const dg = pack.daily_guides;
+  const anchors = getDailyCycleAnchors(pack);
+  const cycles = await getOpenWorldCyclesOffline(pack, online);
+  return {
+    cycles,
+    cycle_anchors: anchors,
+    syndicate_catalog: dg?.syndicate_catalog ?? [],
+    token_standing_values: dg?.token_standing_values ?? {},
+    open_world_field_guides: dg?.open_world_field_guides ?? {},
+    weekly_even_spread: dg?.weekly_even_spread ?? [],
+  };
+}
+
+function calculateTokenBankRunwayOffline(
+  pack: MasterBrowserPack,
+  req: TokenBankRequestPayload
+): Record<string, unknown> {
+  const rawMr = req.mr !== undefined && Number.isFinite(Number(req.mr)) ? Number(req.mr) : 20;
+  const safeMr = Math.max(0, Math.trunc(rawMr));
+  const cap = dailySyndicateCap(safeMr);
+  const bank = req.bank && typeof req.bank === "object" ? req.bank : {};
+  const tokenValues = pack.daily_guides?.token_standing_values ?? {};
+
+  const factionsOut: Record<string, Record<string, unknown>> = {};
+  let totalAll = 0;
+  let healthyCount = 0;
+  let lowCount = 0;
+  let emptyCount = 0;
+
+  for (const [factionId, cfg] of Object.entries(tokenValues)) {
+    let factionStanding = 0;
+    const tokenBreakdown: Record<string, Record<string, unknown>> = {};
+    for (const [tokenKey, tinfo] of Object.entries(cfg.tokens || {})) {
+      const qty = Math.max(0, Math.trunc(Number(bank[tokenKey] ?? 0) || 0));
+      const unit = Math.trunc(Number(tinfo.standing) || 0);
+      const sub = qty * unit;
+      factionStanding += sub;
+      tokenBreakdown[tokenKey] = {
+        label: tinfo.label,
+        unit_standing: unit,
+        qty,
+        subtotal: sub,
+      };
+    }
+
+    totalAll += factionStanding;
+    const days = cap > 0 ? roundTo(factionStanding / cap, 2) : 0.0;
+    const fullDays = cap > 0 ? Math.floor(factionStanding / cap) : 0;
+
+    let status: string;
+    let rec: string;
+    if (days >= 5.0) {
+      status = "healthy";
+      healthyCount += 1;
+      rec = `Banked for ${days.toFixed(1)} days — just do 10s daily turn-ins; skip active farming.`;
+    } else if (days >= 2.0) {
+      status = "low";
+      lowCount += 1;
+      rec = `Low runway (${days.toFixed(1)} days) — schedule a Saturday binge: ${cfg.binge_tip}`;
+    } else {
+      status = "empty";
+      emptyCount += 1;
+      rec = `Empty/Critical (${days.toFixed(1)} days) — binge now to restore 7d runway: ${cfg.binge_tip}`;
+    }
+
+    factionsOut[factionId] = {
+      faction_id: factionId,
+      name: cfg.name,
+      hub: cfg.hub,
+      total_banked_standing: factionStanding,
+      daily_cap: cap,
+      days_of_runway: days,
+      full_days: fullDays,
+      status,
+      next_binge_recommendation: rec,
+      tokens: tokenBreakdown,
+    };
+  }
+
+  return {
+    mr: safeMr,
+    daily_cap: cap,
+    total_banked_standing_all: totalAll,
+    summary: {
+      healthy_count: healthyCount,
+      low_count: lowCount,
+      empty_count: emptyCount,
+    },
+    factions: factionsOut,
+  };
+}
+
+function resolveDailyDayIndex(
+  dayOfWeek: string | null | undefined,
+  spread: DailyWeeklySpreadEntry[],
+  nowMs: number
+): number {
+  if (dayOfWeek) {
+    const key = String(dayOfWeek).trim().toLowerCase();
+    for (const entry of spread) {
+      if (entry.day.toLowerCase() === key || entry.short_day.toLowerCase() === key) {
+        return entry.weekday_index;
+      }
+    }
+  }
+  // Convert JS getUTCDay() (0=Sun..6=Sat) to Python weekday() (0=Mon..6=Sun)
+  return (new Date(nowMs).getUTCDay() + 6) % 7;
+}
+
+async function buildDailyRoutinePlanOffline(
+  pack: MasterBrowserPack,
+  req: DailyPlanRequestPayload
+): Promise<Record<string, unknown>> {
+  const nowMs = Date.now();
+  const dg = pack.daily_guides;
+  const syndicateCatalog = dg?.syndicate_catalog ?? [];
+  const weeklySpread = dg?.weekly_even_spread ?? [];
+
+  const rawHours = req.hours_available !== undefined && Number.isFinite(Number(req.hours_available))
+    ? Number(req.hours_available)
+    : 1.5;
+  const clampedHours = Math.max(0.5, Math.min(6.0, rawHours));
+  const totalBudgetMin = Math.round(clampedHours * 60);
+
+  const rawMr = req.mr !== undefined && Number.isFinite(Number(req.mr)) ? Number(req.mr) : 20;
+  const safeMr = Math.max(0, Math.trunc(rawMr));
+  const synCap = dailySyndicateCap(safeMr);
+  const focCap = dailyFocusCap(safeMr);
+
+  const hasResourceBooster = Boolean(req.has_resource_booster);
+  const hasAffinityBooster = Boolean(req.has_affinity_booster);
+
+  // Resolve open-world cycles
+  const cycles = await getOpenWorldCyclesOffline(pack, Boolean(req.online));
+
+  // Resolve Steel Essence pacing
+  const normSeMode = String(req.se_mode || "essentials").trim().toLowerCase();
+  let effectiveSeTarget: number;
+  if (normSeMode === "essentials") {
+    effectiveSeTarget = DAILY_SE_MODE_DEFAULTS.essentials;
+  } else if (normSeMode === "full_weekly") {
+    effectiveSeTarget = DAILY_SE_MODE_DEFAULTS.full_weekly;
+  } else {
+    const rawTarget = req.weekly_se_target !== undefined && Number.isFinite(Number(req.weekly_se_target))
+      ? Number(req.weekly_se_target)
+      : 170;
+    effectiveSeTarget = Math.max(0, Math.trunc(rawTarget));
+  }
+
+  const dailySeNeeded = roundTo(effectiveSeTarget / 7.0, 1);
+  const incursionGuaranteedSe = 25;
+  const incursionAcolyteSe = hasResourceBooster ? 20 : 10;
+  const totalIncursionSe = incursionGuaranteedSe + incursionAcolyteSe;
+  const extraSeNeededPerDay = Math.max(0.0, roundTo(dailySeNeeded - totalIncursionSe, 1));
+  const seRatePerMin = hasResourceBooster ? 1.0 : 0.5;
+  const extraSpMinutesPerDay = extraSeNeededPerDay > 0 ? Math.ceil(extraSeNeededPerDay / seRatePerMin) : 0;
+  const boosterNote = hasResourceBooster
+    ? "Resource Booster ACTIVE: Acolytes drop 4 SE (instead of 2), doubling Void Cascade SE/hr to ~60 SE/hr and doubling Voidplume/Voca/Ore/Gem pickups (Incursion 5 SE reward stays flat)."
+    : "No Resource Booster: Acolytes drop 2 SE (~30 SE/hr in SP Cascade). Grab a Relay Blessing or 2x Resource Booster before big Saturday Token/Mining binges.";
+
+  const sePacing = {
+    se_mode: normSeMode,
+    weekly_se_target: effectiveSeTarget,
+    daily_se_needed: dailySeNeeded,
+    incursion_guaranteed_se: incursionGuaranteedSe,
+    incursion_acolyte_se: incursionAcolyteSe,
+    total_incursion_se: totalIncursionSe,
+    extra_se_needed_per_day: extraSeNeededPerDay,
+    extra_sp_minutes_per_day: extraSpMinutesPerDay,
+    booster_note: boosterNote,
+  };
+
+  // Resolve Syndicate modes & summary
+  const overrides = req.syndicate_modes && typeof req.syndicate_modes === "object" ? req.syndicate_modes : {};
+  interface ResolvedSyndicate {
+    id: string;
+    name: string;
+    hub: string;
+    cap_type: string;
+    token_bankable: boolean;
+    mode: string;
+    daily_cap: number;
+    est_minutes: number;
+    stacks_with: string[];
+    fastest_tip: string;
+  }
+
+  const resolvedSyndicates: ResolvedSyndicate[] = [];
+  const activeFarmList: ResolvedSyndicate[] = [];
+  const tokenTurninList: ResolvedSyndicate[] = [];
+  const skippedList: ResolvedSyndicate[] = [];
+  let focusActive = true;
+  let totalPotentialStanding = 0;
+
+  for (const syn of syndicateCatalog) {
+    const sid = syn.id;
+    const rawMode = String(overrides[sid] ?? syn.default_mode).trim().toLowerCase();
+    let mode = VALID_DAILY_SYNDICATE_MODES.has(rawMode) ? rawMode : String(syn.default_mode);
+    if (mode === "token_banked" && !syn.token_bankable) {
+      mode = "active";
+    }
+
+    const capVal = syn.cap_type === "focus" ? focCap : synCap;
+    const estMin =
+      mode === "maxed_skip" ? 0 : mode === "token_banked" ? syn.token_turnin_min : syn.fast_method_min;
+
+    const item: ResolvedSyndicate = {
+      id: sid,
+      name: syn.name,
+      hub: syn.hub,
+      cap_type: syn.cap_type,
+      token_bankable: syn.token_bankable,
+      mode,
+      daily_cap: capVal,
+      est_minutes: estMin,
+      stacks_with: syn.stacks_with,
+      fastest_tip: syn.fastest_tip,
+    };
+    resolvedSyndicates.push(item);
+
+    if (syn.cap_type === "focus") {
+      focusActive = mode !== "maxed_skip";
+      continue;
+    }
+
+    if (mode === "maxed_skip") {
+      skippedList.push(item);
+    } else if (mode === "token_banked") {
+      tokenTurninList.push(item);
+      totalPotentialStanding += capVal;
+    } else {
+      totalPotentialStanding += capVal;
+      if (sid !== "core_pledge") {
+        activeFarmList.push(item);
+      }
+    }
+  }
+
+  const syndicateSummary = {
+    mr: safeMr,
+    daily_standing_cap: synCap,
+    daily_focus_cap: focCap,
+    total_potential_standing: totalPotentialStanding,
+    active_farm_count: activeFarmList.length,
+    token_turnin_count: tokenTurninList.length,
+    skipped_count: skippedList.length,
+    syndicates: resolvedSyndicates,
+  };
+
+  // Resolve Today's 7-Day Even Spread
+  const dayIdx = resolveDailyDayIndex(req.day_of_week, weeklySpread, nowMs);
+  const fallbackSpread: DailyWeeklySpreadEntry = {
+    day: "Monday",
+    short_day: "Mon",
+    weekday_index: 0,
+    open_world_focus: "Plains of Eidolon (Cetus)",
+    resource_activity: "Mining",
+    leveling_focus: "Warframe / Primary Forma (ESO or SP Sedna)",
+    weekly_milestone_slice: "Archon Hunt + EDA Prep (check modifiers & polarities)",
+    est_extra_minutes: 25,
+    notes: "Reset day! Grab your Archon Shard early and prep your Elite Deep Archimedea loadout.",
+  };
+  const todaySpread =
+    weeklySpread.find((entry) => entry.weekday_index === dayIdx) ?? weeklySpread[dayIdx] ?? fallbackSpread;
+
+  // Build Right Now Dispatch (1 to 3 urgent time-sensitive actions)
+  const rightNowDispatch: Array<{ urgency: string; world: string; title: string; action: string }> = [];
+  if (cycles.vallis.state === "warm") {
+    rightNowDispatch.push({
+      urgency: "urgent",
+      world: "fortuna",
+      title: `URGENT: Orb Vallis is WARM (${cycles.vallis.time_left_str} left)`,
+      action: "Hit Deck 12 Cave for Charamote/Synathid or Central Lake for Longwinder NOW!",
+    });
+  }
+  if (cycles.cetus.state === "night") {
+    rightNowDispatch.push({
+      urgency: "high",
+      world: "cetus",
+      title: `Cetus NIGHT Active (${cycles.cetus.time_left_str} left)`,
+      action: "Catch Glappid (SE Ocean) / Norg (Gara Toht Lake) or Archwing-hunt Vasca Kavats!",
+    });
+  }
+  if (cycles.cambion.state === "vome" && rightNowDispatch.length < 2) {
+    rightNowDispatch.push({
+      urgency: "medium",
+      world: "deimos",
+      title: `Cambion Drift VOME Active (${cycles.cambion.time_left_str} left)`,
+      action: "Scoop Vome Residue and fish Flagellocanth/Lobotriscid on surface rivers.",
+    });
+  }
+  rightNowDispatch.push({
+    urgency: rightNowDispatch.length > 0 ? "standard" : "high",
+    world: "star_chart",
+    title: `Start with 5 Daily SP Incursions (~15m) for ${totalIncursionSe} SE + Core Pledge`,
+    action: `Guaranteed 25 SE + ~${incursionAcolyteSe} Acolyte SE (${hasResourceBooster ? "Resource Booster ON" : "base rate"}) + passive Core 6 cap.`,
+  });
+  const finalDispatch = rightNowDispatch.slice(0, 3);
+
+  // Build Time-Boxed Schedule Blocks (strictly <= totalBudgetMin)
+  const blocks: Array<Record<string, unknown>> = [];
+  let remaining = totalBudgetMin;
+
+  // Block 1: Daily 5 SP Incursions
+  const incursionMin = Math.min(15, remaining);
+  if (incursionMin > 0) {
+    blocks.push({
+      block_id: "sp_incursions",
+      title: "5 Daily Steel Path Incursions",
+      category: "steel_essence",
+      minutes: incursionMin,
+      simultaneous_gains: [
+        `${totalIncursionSe} Steel Essence (25 guaranteed + ~${incursionAcolyteSe} Acolytes)`,
+        `Core 6 Pledge (+${synCap.toLocaleString("en-US")} passive standing)`,
+        "Primary/Secondary Merciless & Deadhead Arcanes",
+        "Passive Focus from Eximus kills",
+      ],
+      steps: [
+        "Open Steel Path Alert tab and queue Capture/Exterminate/Rescue/Sabotage incursions first.",
+        "Stay in missions ~4–5m if an Acolyte hasn't spawned yet for bonus SE + Arcane.",
+        "Equip 1–2 unranked MR fodder weapons in non-primary slots for free passive Affinity.",
+      ],
+      recommended_loadout: "Speed-clear SP frame (Titania / Volt / Gauss / Saryn) + Incarnon primary",
+      priority_tag: "MUST-DO #1",
+    });
+    remaining -= incursionMin;
+  }
+
+  // Block 2: 10-Second Token Bank Turn-Ins
+  if (tokenTurninList.length > 0 && remaining >= 2) {
+    const turninMin = Math.min(remaining, Math.max(2, Math.ceil(tokenTurninList.length * 0.5)));
+    const namesStr = tokenTurninList.map((s) => s.name).join(", ");
+    const totalTurninStanding = tokenTurninList.length * synCap;
+    blocks.push({
+      block_id: "token_turnins",
+      title: `10-Second Token Bank Turn-Ins (${tokenTurninList.length} Factions)`,
+      category: "syndicate_turnin",
+      minutes: turninMin,
+      simultaneous_gains: [
+        `+${totalTurninStanding.toLocaleString("en-US")} Total Standing in ${turninMin}m!`,
+        `Factions: ${namesStr}`,
+      ],
+      steps: tokenTurninList.map((s) => `${s.name} (${s.hub}): ${s.fastest_tip}`),
+      recommended_loadout: "Fast-travel wheel in Hubs (Hold Q -> Vendor)",
+      priority_tag: "HIGHEST ROI",
+    });
+    remaining -= turninMin;
+  }
+
+  // Block 3: Active Fast Open-World / Simaris Standing Farms
+  if (activeFarmList.length > 0 && remaining >= 4) {
+    const rawFarmMin = activeFarmList.reduce((acc, s) => acc + Math.trunc(s.est_minutes), 0);
+    const maxFarmSlice =
+      totalBudgetMin <= 45 ? remaining : Math.min(remaining, Math.max(12, Math.trunc(totalBudgetMin * 0.3)));
+    const farmMin = Math.min(remaining, rawFarmMin, maxFarmSlice);
+    if (farmMin >= 3) {
+      const includedFarms: ResolvedSyndicate[] = [];
+      let acc = 0;
+      for (const s of activeFarmList) {
+        const m = Math.max(3, Math.trunc(s.est_minutes));
+        if (acc + m <= farmMin || includedFarms.length === 0) {
+          includedFarms.push(s);
+          acc += m;
+        }
+      }
+      const actualMin = Math.min(remaining, Math.max(3, Math.min(farmMin, acc)));
+      blocks.push({
+        block_id: "active_syndicate_caps",
+        title: `Fast Active Standing Caps (${includedFarms.length} Factions)`,
+        category: "open_world",
+        minutes: actualMin,
+        simultaneous_gains: [
+          `+${(includedFarms.length * synCap).toLocaleString("en-US")} Standing (${includedFarms.map((s) => s.name).join(", ")})`,
+          "Open-World Conservation Tags / Fish / Simaris Research",
+        ],
+        steps: includedFarms.map((s) => `${s.name} (~${s.est_minutes}m): ${s.fastest_tip}`),
+        recommended_loadout: "Ivara (Prowl + Sleep Arrow) + Archwing + Tranq Rifle / Oxylus",
+        priority_tag: "FAST CAPS",
+      });
+      remaining -= actualMin;
+    }
+  }
+
+  // Block 4: Multi-Stack SP Omnia Void Cascade
+  const wantsMultistack = extraSpMinutesPerDay > 0 || focusActive || remaining >= 15;
+  if (wantsMultistack && remaining >= 8) {
+    let targetMs: number;
+    if (extraSpMinutesPerDay > 0) {
+      const reserveWeekly = totalBudgetMin >= 90 ? 20 : 0;
+      targetMs = Math.min(Math.max(10, extraSpMinutesPerDay), Math.max(10, remaining - reserveWeekly));
+    } else {
+      targetMs = Math.min(remaining, totalBudgetMin <= 60 ? 20 : 30);
+    }
+    const msMin = Math.min(remaining, targetMs);
+    if (msMin >= 8) {
+      const estSeGain = Math.round(msMin * seRatePerMin);
+      blocks.push({
+        block_id: "sp_void_cascade_multistack",
+        title: "SP Omnia Void Cascade Multi-Stack",
+        category: "multi_stack",
+        minutes: msMin,
+        simultaneous_gains: [
+          `~${estSeGain} Steel Essence (${hasResourceBooster ? "2x Booster" : "Base"})`,
+          `Zero-Lens Focus (up to ${focCap.toLocaleString("en-US")}/day from Thrax kills)`,
+          "Holdfasts Voidplume Bank (Pinions/Quills/Crests)",
+          "Molt Augmented / Zariman Arcanes + Prime Relic Ducats",
+        ],
+        steps: [
+          "Queue Steel Path Omnia Fissure Void Cascade (Zariman) with Radiant or Intact relics.",
+          "Focus Thrax Centurions/Legatus with Madurai/Amp for instant 2,500 Focus per kill.",
+          "Extract once your daily SE target or Focus cap is met.",
+        ],
+        recommended_loadout: "Shield-gate / Overguard Cascade frame (Dante / Revenant / Ash / Xaku) + 7-4-7 Amp",
+        priority_tag: "5-IN-1 STACK",
+      });
+      remaining -= msMin;
+    }
+  }
+
+  // Block 5: Today's 7-Day Even Spread Weekly Milestone Slice
+  if (remaining >= 10) {
+    const weeklyMin = Math.min(remaining, Math.trunc(Number(todaySpread.est_extra_minutes) || 25));
+    blocks.push({
+      block_id: "weekly_even_spread",
+      title: `${todaySpread.day} Weekly Slice: ${todaySpread.weekly_milestone_slice}`,
+      category: "weekly_slice",
+      minutes: weeklyMin,
+      simultaneous_gains: [
+        `Weekly Progress: ${todaySpread.weekly_milestone_slice}`,
+        `Open-World Synergy: ${todaySpread.open_world_focus} (${todaySpread.resource_activity})`,
+      ],
+      steps: [todaySpread.notes, `Focus activity: ${todaySpread.weekly_milestone_slice}.`],
+      recommended_loadout: "Match weekly mission modifiers / Circuit decree synergies",
+      priority_tag: `${todaySpread.short_day.toUpperCase()} SLICE`,
+    });
+    remaining -= weeklyMin;
+  }
+
+  // Block 6: MR Mastery Leveling & Open-World Resource Loop
+  if (remaining >= 6) {
+    const esoNote = hasAffinityBooster
+      ? "Affinity Booster ACTIVE: 1–2 ESO zones maxes any weapon (0->30 in ~5m)!"
+      : "No Affinity Booster: 3–4 ESO zones or Solo Adaro Stealth Silence (~10m per weapon).";
+    blocks.push({
+      block_id: "leveling_and_open_world",
+      title: `MR Leveling & ${todaySpread.open_world_focus} ${todaySpread.resource_activity}`,
+      category: "leveling",
+      minutes: remaining,
+      simultaneous_gains: [
+        `Mastery XP: ${todaySpread.leveling_focus}`,
+        `Open-World Stockpile: ${todaySpread.open_world_focus} ${todaySpread.resource_activity}`,
+        "Forma / Helminth Subsume Pipeline",
+      ],
+      steps: [
+        esoNote,
+        `Run the ${todaySpread.open_world_focus} ${todaySpread.resource_activity} loop from the Tactical Field Guide.`,
+        "Keep Foundry crafting 1x Forma + 2–3 unmastered MR items every 24 hours.",
+      ],
+      recommended_loadout: "Mirage / Saryn (ESO) or Ivara + Sunpoint Drill / Oxylus (Open World)",
+      priority_tag: "MR & LOOT",
+    });
+    remaining = 0;
+  }
+
+  blocks.forEach((blk, idx) => {
+    blk.order = idx + 1;
+  });
+
+  const scheduledMin = blocks.reduce((acc, b) => acc + Math.trunc(Number(b.minutes) || 0), 0);
+  return {
+    budget_summary: {
+      hours_available: clampedHours,
+      total_budget_min: totalBudgetMin,
+      scheduled_min: scheduledMin,
+      unallocated_min: Math.max(0, totalBudgetMin - scheduledMin),
+      has_resource_booster: hasResourceBooster,
+      has_affinity_booster: hasAffinityBooster,
+    },
+    cycles,
+    right_now_dispatch: finalDispatch,
+    schedule_blocks: blocks,
+    se_pacing: sePacing,
+    syndicate_summary: syndicateSummary,
+    today_spread: todaySpread,
+    weekly_even_spread: weeklySpread,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Unified `/api/master/*`, `/api/weekly/*`, `/api/market/*`, `/api/daily/*` Offline Router
 // ---------------------------------------------------------------------------
 
 export async function handleMasterOfflineGet(pathname: string, searchParams: URLSearchParams): Promise<unknown> {
@@ -6112,6 +6958,12 @@ export async function handleMasterOfflineGet(pathname: string, searchParams: URL
   if (pathname === "/api/weekly/dashboard") {
     const online = searchParams.get("online") !== "false";
     return await getWeeklyDashboardOffline(pack, online);
+  }
+
+  // 0a2. /api/daily/guides
+  if (pathname === "/api/daily/guides") {
+    const online = searchParams.get("online") !== "false";
+    return await getDailyGuidesOffline(pack, online);
   }
 
   // 0b. /api/market/build-price/{build_id}
@@ -6444,6 +7296,16 @@ export async function handleMasterOfflinePost(pathname: string, body: unknown): 
   if (pathname === "/api/weekly/steel-essence") {
     const pack = await getMasterPack();
     return calculateSteelEssenceBudgetOffline(pack, (body || {}) as SteelEssenceBudgetRequest);
+  }
+
+  if (pathname === "/api/daily/plan") {
+    const pack = await getMasterPack();
+    return await buildDailyRoutinePlanOffline(pack, (body || {}) as DailyPlanRequestPayload);
+  }
+
+  if (pathname === "/api/daily/token-bank") {
+    const pack = await getMasterPack();
+    return calculateTokenBankRunwayOffline(pack, (body || {}) as TokenBankRequestPayload);
   }
 
   if (pathname === "/api/master/community/evaluate") {

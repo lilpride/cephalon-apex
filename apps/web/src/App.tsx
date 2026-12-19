@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { apiGet, getRuntimeMode, type RuntimeMode } from "./api";
 import AlecaImportWizard from "./components/AlecaImportWizard";
 import CodexTutor from "./components/CodexTutor";
+import DailyRoutineHub from "./components/DailyRoutineHub";
 import FarmingHub from "./components/FarmingHub";
 import IntelHub from "./components/IntelHub";
 import MasteryHub from "./components/MasteryHub";
@@ -17,6 +18,7 @@ import { useTennoInventory } from "./profileStore";
 type SectionId =
   | "showcase"
   | "shards"
+  | "daily"
   | "weekly"
   | "modding"
   | "mastery"
@@ -28,6 +30,7 @@ type SectionId =
 const NAV_ITEMS: { id: SectionId; label: string; tag: string }[] = [
   { id: "showcase", label: "Overframe Showcase", tag: "2.9K" },
   { id: "shards", label: "5-Shard Comparator", tag: "SHARD" },
+  { id: "daily", label: "Daily Routine", tag: "DAILY" },
   { id: "weekly", label: "Weekly Hub & EDA/ETA", tag: "WEEKLY" },
   { id: "modding", label: "Modding & WASM Lab", tag: "DPS" },
   { id: "mastery", label: "MR → LR4–6 Planner", tag: "XP" },
@@ -194,6 +197,9 @@ export default function App() {
           />
         )}
         {section === "shards" && <ShardComparator />}
+        {section === "daily" && (
+          <DailyRoutineHub onNavigateWeekly={() => setSection("weekly")} />
+        )}
         {section === "weekly" && (
           <WeeklyHub
             onOpenImportWizard={() => setImportWizardOpen(true)}

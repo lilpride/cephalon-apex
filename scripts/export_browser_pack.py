@@ -696,6 +696,9 @@ def build_master_pack(latest_patch_fallback: str = "2026.12") -> dict[str, Any] 
     # 11. Deterministic Offline Weekly Rotation Anchor Tables
     weekly_anchor = _build_weekly_anchor()
 
+    # 12. Daily Routine & Open-World Field Guides
+    daily_guides = _build_daily_guides()
+
     master_pack: dict[str, Any] = {
         "pack_format": "cephalon-apex-master-pack-v1",
         "generated_utc": datetime.now(UTC).isoformat(),
@@ -720,6 +723,7 @@ def build_master_pack(latest_patch_fallback: str = "2026.12") -> dict[str, Any] 
         "images": images,
         "prices": prices,
         "weekly_anchor": weekly_anchor,
+        "daily_guides": daily_guides,
         "warframes": warframes,
         "weapons": weapons,
         "shards": shards,
@@ -860,6 +864,23 @@ def _build_weekly_anchor() -> dict[str, Any]:
                 {"id": "netracells_archimedea", "vendor": "Netracells + EDA/ETA", "currency": "Search Pulses"},
             ],
         }
+
+
+def _build_daily_guides() -> dict[str, Any]:
+    """Export deterministic Open-World cycle anchors, standing pools, token values,
+    tactical open-world field guides, and 7-day even spread into wf-master-pack.json."""
+    try:
+        from wf_helper.progression import daily_routine as dr
+
+        return {
+            "cycle_anchors": dr.OPEN_WORLD_CYCLE_ANCHORS,
+            "syndicate_catalog": list(dr.SYNDICATE_CATALOG),
+            "token_standing_values": dr.TOKEN_STANDING_VALUES,
+            "open_world_field_guides": dr.OPEN_WORLD_FIELD_GUIDES,
+            "weekly_even_spread": list(dr.WEEKLY_EVEN_SPREAD_MON_SUN),
+        }
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 build_master_browser_pack = build_master_pack

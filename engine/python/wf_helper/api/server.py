@@ -34,6 +34,12 @@ from wf_helper.intel.weekly_rotations import (
     get_weekly_dashboard,
 )
 from wf_helper.intel.worldstate_market import get_worldstate_dashboard, lookup_market_item_price
+from wf_helper.progression.daily_routine import (
+    build_daily_routine_plan,
+    calculate_token_bank_runway,
+    get_daily_guides_payload,
+    get_open_world_cycles,
+)
 from wf_helper.progression.farming_and_leveling import (
     LEVELING_PLAYBOOKS,
     VOSFOR_COLLECTIONS,
@@ -820,6 +826,49 @@ def api_weekly_steel_essence(req: SteelEssenceBudgetRequest) -> dict[str, Any]:
         selected_items=req.selected_items,
         include_incursions_per_week=req.include_incursions_per_week,
     )
+
+
+class DailyPlanRequest(BaseModel):
+    hours_available: float = 1.5
+    mr: int = 20
+    has_resource_booster: bool = False
+    has_affinity_booster: bool = False
+    se_mode: str = "essentials"
+    weekly_se_target: int = 170
+    syndicate_modes: dict[str, str] = {}
+    day_of_week: str | None = None
+    online: bool = False
+
+
+class TokenBankRequest(BaseModel):
+    mr: int = 20
+    bank: dict[str, int] = {}
+
+
+@app.post("/api/daily/plan")
+def api_daily_plan(req: DailyPlanRequest) -> dict[str, Any]:
+    cycles = get_open_world_cycles(RAW_DIR / "live", online=req.online)
+    return build_daily_routine_plan(
+        hours_available=req.hours_available,
+        mr=req.mr,
+        has_resource_booster=req.has_resource_booster,
+        has_affinity_booster=req.has_affinity_booster,
+        se_mode=req.se_mode,
+        weekly_se_target=req.weekly_se_target,
+        syndicate_modes=req.syndicate_modes,
+        day_of_week=req.day_of_week,
+        cycles=cycles,
+    )
+
+
+@app.get("/api/daily/guides")
+def api_daily_guides(online: bool = Query(default=True)) -> dict[str, Any]:
+    return get_daily_guides_payload(RAW_DIR / "live", online=online)
+
+
+@app.post("/api/daily/token-bank")
+def api_daily_token_bank(req: TokenBankRequest) -> dict[str, Any]:
+    return calculate_token_bank_runway(mr=req.mr, bank=req.bank)
 
 
 @app.post("/api/master/community/evaluate")
